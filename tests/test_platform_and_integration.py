@@ -480,6 +480,64 @@ def test_real_non_child_zombie_skipped_immediately() -> None:
             parent.wait(timeout=2)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX orphan vs setsid session semantics")
+def test_real_orphan_vs_detached_setsid_classification() -> None:
+    """Verify scan_ports flags a truly orphaned dev child but NOT a detached setsid() process."""
+    listener_code = (
+        "import socket, time; "
+        "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1); "
+        "print(s.getsockname()[1], flush=True); "
+        "time.sleep(30)"
+    )
+
+    def _spawn_via_exiting_parent(*, child_new_session: bool) -> tuple[int, int]:
+        launcher = (
+            "import os, subprocess, sys\n"
+            f"c = subprocess.Popen([sys.executable, '-c', {listener_code!r}], "
+            f"stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, "
+            f"start_new_session={child_new_session!r})\n"
+            "port = c.stdout.readline().strip()\n"
+            "print(f'{c.pid} {port}', flush=True)\n"
+            "os._exit(0)\n"
+        )
+        mid = subprocess.Popen(
+            [sys.executable, "-c", launcher],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        assert mid.stdout is not None
+        out = mid.stdout.readline().strip()
+        mid.wait(timeout=5)
+        pid_s, port_s = out.split()
+        return int(pid_s), int(port_s)
+
+    orphan_pid: int | None = None
+    detached_pid: int | None = None
+    try:
+        orphan_pid, orphan_port = _spawn_via_exiting_parent(child_new_session=False)
+        detached_pid, detached_port = _spawn_via_exiting_parent(child_new_session=True)
+        # Allow kernel a brief moment to complete reparenting after mid exited
+        time.sleep(0.1)
+
+        res = scan_ports(show_all=False, ports={orphan_port, detached_port})
+        by_pid = {p.pid: p for p in res.processes}
+
+        assert orphan_pid in by_pid
+        assert by_pid[orphan_pid].status_label == "orphaned"
+
+        assert detached_pid in by_pid
+        assert by_pid[detached_pid].status_label == "healthy"
+    finally:
+        for pid in (orphan_pid, detached_pid):
+            if pid is not None:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+
+
 # ---------------------------------------------------------------------------
 # Seeded adversarial / fuzzing property tests
 # ---------------------------------------------------------------------------

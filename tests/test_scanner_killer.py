@@ -23,6 +23,7 @@ from portctl.killer import (
 from portctl.scanner import (
     ProcessInfo,
     ScanAccessDenied,
+    _is_linux_systemd_service,
     _parse_macos_netstat_output,
     bind_label,
     get_process_info,
@@ -247,6 +248,138 @@ def test_docker_proxy_not_marked_orphaned_and_zombie_preserved() -> None:
         zinfo = get_process_info(201, 3000, "127.0.0.1")
         assert zinfo is not None
         assert zinfo.status_label == "zombie"
+
+
+def test_orphan_detection_ignores_launchd_systemd_and_setsid_daemons(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _make_proc(name: str, cmd: list[str], ppid: int) -> MagicMock:
+        p = MagicMock()
+        p.name.return_value = name
+        p.cmdline.return_value = cmd
+        p.cwd.return_value = None
+        p.create_time.return_value = 1000.0
+        p.memory_info.return_value = SimpleNamespace(rss=4096)
+        p.ppid.return_value = ppid
+        p.status.return_value = psutil.STATUS_RUNNING
+        p.username.return_value = "dev"
+        p.uids.return_value = SimpleNamespace(real=501)
+        return p
+
+    # 1. macOS launchd Homebrew redis-server and launchd-started node agent (sid == 1) -> healthy
+    monkeypatch.setattr("portctl.scanner.sys.platform", "darwin")
+    redis_proc = _make_proc("redis-server", ["redis-server"], ppid=1)
+    with (
+        patch("portctl.scanner.psutil.Process", return_value=redis_proc),
+        patch("portctl.scanner._get_pgid", return_value=1766),
+        patch("portctl.scanner._get_sid", return_value=1),
+    ):
+        info = get_process_info(1766, 6379, "127.0.0.1")
+        assert info is not None
+        assert info.status_label == "healthy"
+
+    launchd_node = _make_proc("node", ["node", "server.js"], ppid=1)
+    with (
+        patch("portctl.scanner.psutil.Process", return_value=launchd_node),
+        patch("portctl.scanner._get_pgid", return_value=2000),
+        patch("portctl.scanner._get_sid", return_value=1),
+    ):
+        info = get_process_info(2000, 3000, "127.0.0.1")
+        assert info is not None
+        assert info.status_label == "healthy"
+
+    # 2. Detached setsid() daemon (sid == pid) -> healthy
+    detached_py = _make_proc("python3", ["python3", "worker.py"], ppid=1)
+    with (
+        patch("portctl.scanner.psutil.Process", return_value=detached_py),
+        patch("portctl.scanner._get_pgid", return_value=2001),
+        patch("portctl.scanner._get_sid", return_value=2001),
+    ):
+        info = get_process_info(2001, 8000, "127.0.0.1")
+        assert info is not None
+        assert info.status_label == "healthy"
+
+    # 3. Linux systemd Type=forking .service unit (even with dead starter pgid/sid) -> healthy
+    monkeypatch.setattr("portctl.scanner.sys.platform", "linux")
+    systemd_py = _make_proc("python3", ["python3", "app.py"], ppid=1)
+    with (
+        patch("portctl.scanner.psutil.Process", return_value=systemd_py),
+        patch("portctl.scanner._is_linux_systemd_service", return_value=True),
+        patch("portctl.scanner._get_pgid", return_value=99999),
+        patch("portctl.scanner._get_sid", return_value=99999),
+        patch("portctl.scanner.psutil.pid_exists", return_value=False),
+    ):
+        info = get_process_info(2002, 8000, "127.0.0.1")
+        assert info is not None
+        assert info.status_label == "healthy"
+
+
+def test_orphan_detection_flags_only_genuine_orphaned_dev_processes(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _make_proc(name: str, cmd: list[str], ppid: int) -> MagicMock:
+        p = MagicMock()
+        p.name.return_value = name
+        p.cmdline.return_value = cmd
+        p.cwd.return_value = None
+        p.create_time.return_value = 1000.0
+        p.memory_info.return_value = SimpleNamespace(rss=4096)
+        p.ppid.return_value = ppid
+        p.status.return_value = psutil.STATUS_RUNNING
+        p.username.return_value = "dev"
+        p.uids.return_value = SimpleNamespace(real=501)
+        return p
+
+    # 1. macOS orphaned python dev server (ppid=1, dead shell sid/pgid) -> orphaned
+    monkeypatch.setattr("portctl.scanner.sys.platform", "darwin")
+    orphan_py = _make_proc("python3.12", ["python3", "-m", "http.server", "8871"], ppid=1)
+    with (
+        patch("portctl.scanner.psutil.Process", return_value=orphan_py),
+        patch("portctl.scanner._get_pgid", return_value=90297),
+        patch("portctl.scanner._get_sid", return_value=90297),
+        patch("portctl.scanner.psutil.pid_exists", side_effect=lambda p: p == 1),
+    ):
+        info = get_process_info(90490, 8871, "127.0.0.1")
+        assert info is not None
+        assert info.status_label == "orphaned"
+
+    # 2. Non-dev daemon (redis-server) is NOT marked orphaned even if pgid/sid exited
+    non_dev = _make_proc("redis-server", ["redis-server"], ppid=1)
+    with (
+        patch("portctl.scanner.psutil.Process", return_value=non_dev),
+        patch("portctl.scanner._get_pgid", return_value=90297),
+        patch("portctl.scanner._get_sid", return_value=90297),
+        patch("portctl.scanner.psutil.pid_exists", return_value=False),
+    ):
+        info = get_process_info(90491, 6379, "127.0.0.1")
+        assert info is not None
+        assert info.status_label == "healthy"
+
+    # 3. Linux dev server reparented to systemd --user subreaper with dead session -> orphaned
+    monkeypatch.setattr("portctl.scanner.sys.platform", "linux")
+    orphan_node = _make_proc("node", ["node", "vite"], ppid=1500)
+    with (
+        patch("portctl.scanner.psutil.Process", return_value=orphan_node),
+        patch("portctl.scanner._is_linux_systemd_subreaper", return_value=True),
+        patch("portctl.scanner._is_linux_systemd_service", return_value=False),
+        patch("portctl.scanner._get_pgid", return_value=8000),
+        patch("portctl.scanner._get_sid", return_value=8000),
+        patch("portctl.scanner.psutil.pid_exists", side_effect=lambda p: p == 1500),
+    ):
+        info = get_process_info(8050, 5173, "127.0.0.1")
+        assert info is not None
+        assert info.status_label == "orphaned"
+
+    # 4. _is_linux_systemd_service protects distinct .service cgroups but allows same-session/runner orphans
+    with patch(
+        "portctl.scanner._read_linux_cgroup_paths",
+        side_effect=lambda p: (
+            {"/system.slice/myapi.service"} if p == 100 else {"/user.slice/user-1000.slice/session-1.scope"}
+        ),
+    ):
+        assert _is_linux_systemd_service(100) is True
+
+    with patch(
+        "portctl.scanner._read_linux_cgroup_paths",
+        side_effect=lambda p: {"/system.slice/actions.runner.demo.service"},
+    ):
+        assert _is_linux_systemd_service(100) is False
 
 
 def test_psutil_59_connections_fallback() -> None:

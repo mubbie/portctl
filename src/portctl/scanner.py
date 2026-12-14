@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import ipaddress
+import os
 import socket
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from portctl.frameworks import (
     detect_framework,
     find_project_root,
     is_docker_process,
+    is_known_runtime,
     project_name_from_root,
 )
 from portctl.utils import normalize_process_name
@@ -105,20 +107,145 @@ def _read_proc_attr(proc: psutil.Process, attr: str) -> tuple[Any, str]:
         return (None, "error")
 
 
-def _pid_exists_cached(ppid: int, cache: Optional[dict[int, bool]]) -> bool:
+def _pid_exists_cached(pid: int, cache: Optional[dict[int, bool]]) -> bool:
     if cache is None:
-        return bool(psutil.pid_exists(ppid))
-    cached = cache.get(ppid)
+        return bool(psutil.pid_exists(pid))
+    cached = cache.get(pid)
     if cached is None:
-        cached = bool(psutil.pid_exists(ppid))
-        cache[ppid] = cached
+        cached = bool(psutil.pid_exists(pid))
+        cache[pid] = cached
     return cached
+
+
+def _get_pgid(pid: int) -> Optional[int]:
+    """Return the POSIX process group ID for *pid*, or None if unavailable."""
+    getpgid = getattr(os, "getpgid", None)
+    if getpgid is None or sys.platform == "win32":
+        return None
+    try:
+        pgid = getpgid(pid)
+        return int(pgid) if isinstance(pgid, int) else None
+    except OSError:
+        return None
+
+
+def _get_sid(pid: int) -> Optional[int]:
+    """Return the POSIX session ID for *pid*, or None if unavailable."""
+    getsid = getattr(os, "getsid", None)
+    if getsid is None or sys.platform == "win32":
+        return None
+    try:
+        sid = getsid(pid)
+        return int(sid) if isinstance(sid, int) else None
+    except OSError:
+        return None
+
+
+def _read_linux_cgroup_paths(pid: int | str) -> set[str]:
+    """Read cgroup paths from /proc/<pid>/cgroup on Linux."""
+    try:
+        content = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    paths: set[str] = set()
+    for line in content.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) < 3:
+            continue
+        cg_path = parts[2].strip()
+        if cg_path:
+            paths.add(cg_path)
+    return paths
+
+
+def _is_linux_systemd_service(pid: int) -> bool:
+    """Return True on Linux if *pid* runs in a systemd .service/system.slice distinct from portctl's own."""
+    if not sys.platform.startswith("linux"):
+        return False
+    target_paths = _read_linux_cgroup_paths(pid)
+    if not target_paths:
+        return False
+    self_paths = _read_linux_cgroup_paths("self")
+    for cg_path in target_paths:
+        if cg_path in self_paths:
+            continue
+        if "/system.slice/" in cg_path or cg_path.endswith(".service"):
+            return True
+    return False
+
+
+def _is_linux_systemd_subreaper(ppid: int, cache: Optional[dict[int, bool]] = None) -> bool:
+    """Return True on Linux if *ppid* is a user systemd instance acting as a subreaper."""
+    if not sys.platform.startswith("linux") or ppid <= 1:
+        return False
+    if cache is not None and ppid in cache:
+        return cache[ppid]
+    is_systemd = False
+    if isinstance(psutil.Process, type):
+        try:
+            name = psutil.Process(ppid).name()
+            is_systemd = isinstance(name, str) and normalize_process_name(name) == "systemd"
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            is_systemd = False
+    if cache is not None:
+        cache[ppid] = is_systemd
+    return is_systemd
+
+
+def _is_orphaned_dev_process(
+    pid: int,
+    ppid: Optional[int],
+    norm_name: Optional[str],
+    framework: Optional[str],
+    docker_proc: bool,
+    pid_exists_cache: Optional[dict[int, bool]] = None,
+    systemd_parent_cache: Optional[dict[int, bool]] = None,
+) -> bool:
+    """Conservatively classify a POSIX dev process as orphaned only on positive evidence.
+
+    Never marks a process orphaned merely for having ppid == 1 (which includes macOS
+    launchd/Homebrew agents and Linux systemd services). Requires ALL of:
+    1. POSIX platform, non-Docker, and a known dev runtime or detected dev framework.
+    2. Reparented (ppid == 1, Linux systemd --user subreaper, or missing parent PID).
+    3. Not running inside a Linux systemd .service cgroup.
+    4. Not in session 1 (launchd/init) and not its own session leader (setsid/systemd).
+    5. Its original session leader or process-group leader (> 1, != pid) has exited.
+    """
+    if sys.platform == "win32" or docker_proc or ppid is None or ppid <= 0:
+        return False
+    if framework is None and not is_known_runtime(norm_name):
+        return False
+
+    reparented = (
+        ppid == 1
+        or _is_linux_systemd_subreaper(ppid, systemd_parent_cache)
+        or not _pid_exists_cached(ppid, pid_exists_cache)
+    )
+    if not reparented:
+        return False
+
+    if _is_linux_systemd_service(pid):
+        return False
+
+    pgid = _get_pgid(pid)
+    sid = _get_sid(pid)
+    if pgid is None or sid is None:
+        return False
+
+    # Exclude launchd jobs (sid == 1) and intentionally detached / service sessions (sid == pid)
+    if sid == 1 or sid == pid:
+        return False
+
+    dead_session = sid > 1 and not _pid_exists_cached(sid, pid_exists_cache)
+    dead_pgrp = pgid > 1 and pgid != pid and not _pid_exists_cached(pgid, pid_exists_cache)
+    return dead_session or dead_pgrp
 
 
 def _read_pid_snapshot(
     pid: int,
     proc: Optional[psutil.Process] = None,
     pid_exists_cache: Optional[dict[int, bool]] = None,
+    systemd_parent_cache: Optional[dict[int, bool]] = None,
 ) -> Optional[_PidSnapshot]:
     """Collect process metadata for *pid* using oneshot() batching.
 
@@ -233,18 +360,21 @@ def _read_pid_snapshot(
     docker_proc = is_docker_process(name)
     framework = None if docker_proc else detect_framework(cmdline, name, project_root, port=None)
 
+    norm_name = normalize_process_name(name) if name and name not in ("[unknown]", "[access denied]") else None
+
     status_label = "healthy"
     if saw_zombie or (proc_status and proc_status == psutil.STATUS_ZOMBIE):
         status_label = "zombie"
-    elif ppid is not None and sys.platform != "win32" and not docker_proc:
-        if ppid == 1:
-            status_label = "orphaned"
-        elif ppid == 0:
-            pass  # kernel process
-        elif not _pid_exists_cached(ppid, pid_exists_cache):
-            status_label = "orphaned"
-
-    norm_name = normalize_process_name(name) if name and name not in ("[unknown]", "[access denied]") else None
+    elif _is_orphaned_dev_process(
+        pid=pid,
+        ppid=ppid,
+        norm_name=norm_name,
+        framework=framework,
+        docker_proc=docker_proc,
+        pid_exists_cache=pid_exists_cache,
+        systemd_parent_cache=systemd_parent_cache,
+    ):
+        status_label = "orphaned"
 
     return _PidSnapshot(
         pid=pid,
@@ -669,6 +799,7 @@ def scan_ports(
     use_cached_path = get_process_info is _DEFAULT_GET_PROCESS_INFO
     snapshot_cache: dict[int, Optional[_PidSnapshot]] = {}
     pid_exists_cache: dict[int, bool] = {}
+    systemd_parent_cache: dict[int, bool] = {}
 
     for port, pid, bind_ip, proc in entries:
         key = (port, pid, bind_ip)
@@ -679,7 +810,10 @@ def scan_ports(
         if use_cached_path:
             if pid not in snapshot_cache:
                 snapshot_cache[pid] = _read_pid_snapshot(
-                    pid, proc=proc, pid_exists_cache=pid_exists_cache,
+                    pid,
+                    proc=proc,
+                    pid_exists_cache=pid_exists_cache,
+                    systemd_parent_cache=systemd_parent_cache,
                 )
             snapshot = snapshot_cache[pid]
             if snapshot is None:
