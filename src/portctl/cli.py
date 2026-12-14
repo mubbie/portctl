@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import math
+import os
 import re
 import subprocess
 import sys
-import webbrowser
 from enum import Enum
-from typing import Optional
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Optional
 
 import typer
 from rich.console import Console
 from rich.markup import escape
 
-from portctl import __version__
+import portctl
 from portctl.display import (
     render_banner,
     render_check_result,
@@ -21,10 +23,29 @@ from portctl.display import (
     render_kill_result,
     render_privilege_hint,
     render_table,
+    sanitize_terminal_text,
 )
-from portctl.killer import kill_process
+from portctl.killer import (
+    _get_ancestor_pids,
+    _is_protected,
+    _is_protected_pid,
+    is_foreign_owner,
+    kill_process,
+    kill_risk_reasons,
+)
 from portctl.scanner import ProcessInfo, ScanAccessDenied, get_git_branch, get_process_tree, scan_ports
 from portctl.utils import copy_to_clipboard, format_command
+
+if TYPE_CHECKING:
+    import webbrowser as webbrowser
+
+# Documented exit codes so scripts can distinguish outcomes reliably.
+# (Exit code 2 is reserved by Click/Typer for CLI argument/usage errors.)
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_NOT_FOUND = 3
+EXIT_PERMISSION_DENIED = 4
+EXIT_REFUSED = 5
 
 app = typer.Typer(
     name="portctl",
@@ -35,6 +56,29 @@ app = typer.Typer(
 stdout_console = Console()
 stderr_console = Console(stderr=True)
 
+_PORT_SINGLE_RE = re.compile(r"^[0-9]+$", re.ASCII)
+_PORT_RANGE_RE = re.compile(r"^([0-9]+)-([0-9]+)$", re.ASCII)
+_PORT_LIKE_RE = re.compile(r"^(?:-[0-9]+|[0-9]+-[0-9-]*|\d+(?:-\d+)?)$")
+
+
+def __getattr__(name: str) -> Any:
+    if name == "webbrowser":
+        import webbrowser as _webbrowser
+
+        globals()["webbrowser"] = _webbrowser
+        return _webbrowser
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _get_webbrowser() -> ModuleType:
+    wb = globals().get("webbrowser")
+    if isinstance(wb, ModuleType):
+        return wb
+    import webbrowser as _webbrowser
+
+    globals()["webbrowser"] = _webbrowser
+    return _webbrowser
+
 
 class SortKey(str, Enum):
     port = "port"
@@ -43,9 +87,9 @@ class SortKey(str, Enum):
 
 
 SORT_FUNCTIONS: dict[str, tuple] = {
-    "port": (lambda p: p.port, False),
-    "mem": (lambda p: p.memory_bytes or 0, True),
-    "uptime": (lambda p: p.uptime_seconds or 0, True),
+    "port": (lambda p: (p.port, p.pid, p.bind_address), False),
+    "mem": (lambda p: (p.memory_bytes or 0, -p.port, -p.pid), True),
+    "uptime": (lambda p: (p.uptime_seconds or 0, -p.port, -p.pid), True),
 }
 
 
@@ -63,39 +107,49 @@ def _matches_filter(proc: ProcessInfo, filters: list[str]) -> bool:
 
 def _validate_port(port: int) -> None:
     if not (1 <= port <= 65535):
-        stdout_console.print(f"[red]Invalid port: {port} (must be between 1 and 65535)[/]")
-        raise typer.Exit(1)
+        stderr_console.print(f"[red]Invalid port: {port} (must be between 1 and 65535)[/]")
+        raise typer.Exit(EXIT_ERROR)
+
+
+def _validate_timeout(timeout: float) -> None:
+    if not math.isfinite(timeout) or timeout <= 0:
+        stderr_console.print("[red]--timeout must be a positive number.[/]")
+        raise typer.Exit(EXIT_ERROR)
 
 
 def _parse_port_target(s: str) -> tuple[str, int, int] | None:
     s = s.strip()
-    m = re.match(r"^(\d+)-(\d+)$", s)
+    m = _PORT_RANGE_RE.match(s)
     if m:
         start, end = int(m.group(1)), int(m.group(2))
         if 1 <= start <= end <= 65535:
             return ("range", start, end)
         return None
-    try:
+    if _PORT_SINGLE_RE.match(s):
         port = int(s)
         if 1 <= port <= 65535:
             return ("single", port, port)
-    except ValueError:
-        pass
     return None
 
 
-def _scan_and_build_map() -> dict[int, list[ProcessInfo]]:
-    """Scan all ports once and return a port -> list of ProcessInfo map.
+def _scan_and_build_map(
+    ports: Optional[set[int]] = None,
+    port_range: Optional[tuple[int, int]] = None,
+) -> dict[int, list[ProcessInfo]]:
+    """Scan listening ports once and return a port -> list of ProcessInfo map.
 
     Multiple processes can listen on the same port with different bind addresses.
-    Exits with error if the OS denies access to enumerate connections.
+    Exits with EXIT_PERMISSION_DENIED if the OS denies connection enumeration entirely.
     """
     try:
-        result = scan_ports(show_all=True)
+        if ports is not None or port_range is not None:
+            result = scan_ports(show_all=True, ports=ports, port_range=port_range)
+        else:
+            result = scan_ports(show_all=True)
     except ScanAccessDenied:
         render_privilege_hint(stderr_console)
-        stdout_console.print("[red]Cannot enumerate connections. Aborting.[/]")
-        raise typer.Exit(1)
+        stderr_console.print("[red]Cannot enumerate connections. Aborting.[/]")
+        raise typer.Exit(EXIT_PERMISSION_DENIED)
     if result.pids_missing:
         render_privilege_hint(stderr_console)
     port_map: dict[int, list[ProcessInfo]] = {}
@@ -104,44 +158,104 @@ def _scan_and_build_map() -> dict[int, list[ProcessInfo]]:
     return port_map
 
 
+def _render_port_range(port_map: dict[int, list[ProcessInfo]], start: int, end: int) -> None:
+    """Render a port range in batched chunks to stay fast even on large ranges."""
+    use_color = stdout_console.color_system is not None and not stdout_console.no_color
+    chunk_size = 1000
+
+    if not use_color:
+        lines: list[str] = []
+        for port in range(start, end + 1):
+            infos = port_map.get(port)
+            if infos:
+                multi = len(infos) > 1
+                for info in infos:
+                    proc_label = sanitize_terminal_text(info.process_name or "-")
+                    bind_part = f" ({sanitize_terminal_text(info.bind_address)})" if multi and info.bind_address else ""
+                    fw_part = f" [{sanitize_terminal_text(info.framework)}]" if info.framework else ""
+                    lines.append(f"  :{port} {proc_label} (PID {info.pid}){bind_part}{fw_part}\n")
+            else:
+                lines.append(f"  :{port} free\n")
+            if len(lines) >= chunk_size:
+                stdout_console.file.write("".join(lines))
+                lines.clear()
+        if lines:
+            stdout_console.file.write("".join(lines))
+        return
+
+    from rich.text import Text
+
+    chunk = Text()
+    lines_in_chunk = 0
+
+    for port in range(start, end + 1):
+        infos = port_map.get(port)
+        if infos:
+            multi = len(infos) > 1
+            for info in infos:
+                if lines_in_chunk:
+                    chunk.append("\n")
+                chunk.append("  ")
+                chunk.append(f":{port}", style="red")
+                proc_label = sanitize_terminal_text(info.process_name or "-")
+                chunk.append(f" {proc_label} (PID {info.pid})")
+                if multi and info.bind_address:
+                    chunk.append(f" ({sanitize_terminal_text(info.bind_address)})", style="dim")
+                if info.framework:
+                    chunk.append(f" [{sanitize_terminal_text(info.framework)}]")
+                lines_in_chunk += 1
+        else:
+            if lines_in_chunk:
+                chunk.append("\n")
+            chunk.append("  ")
+            chunk.append(f":{port}", style="green")
+            chunk.append(" free")
+            lines_in_chunk += 1
+
+        if lines_in_chunk >= chunk_size:
+            stdout_console.print(chunk, highlight=False, soft_wrap=True)
+            chunk = Text()
+            lines_in_chunk = 0
+
+    if lines_in_chunk:
+        stdout_console.print(chunk, highlight=False, soft_wrap=True)
+
+
 def _handle_port_target(target: str) -> None:
     parsed = _parse_port_target(target)
     if parsed is None:
-        stdout_console.print(f"[red]Invalid port or range: {escape(target)}[/]")
-        raise typer.Exit(1)
+        stderr_console.print(f"[red]Invalid port or range: {escape(sanitize_terminal_text(target))}[/]")
+        raise typer.Exit(EXIT_ERROR)
 
     kind, start, end = parsed
 
     with stdout_console.status("Scanning...", spinner="dots"):
-        port_map = _scan_and_build_map()
+        if kind == "single":
+            port_map = _scan_and_build_map(ports={start})
+        else:
+            port_map = _scan_and_build_map(port_range=(start, end))
 
     if kind == "single":
         infos = port_map.get(start)
         if not infos:
             render_check_result(stdout_console, start, None)
         else:
+            git_cache: dict[Optional[str], Optional[str]] = {}
+            tree_cache: dict[int, list[tuple[int, str]]] = {}
             for info in infos:
-                git_branch = get_git_branch(info.cwd)
-                tree = get_process_tree(info.pid)
-                render_inspect(stdout_console, info, git_branch, tree)
+                if info.cwd not in git_cache:
+                    git_cache[info.cwd] = get_git_branch(info.cwd)
+                if info.pid not in tree_cache:
+                    tree_cache[info.pid] = get_process_tree(info.pid)
+                render_inspect(stdout_console, info, git_cache[info.cwd], tree_cache[info.pid])
     else:
-        for port in range(start, end + 1):
-            infos = port_map.get(port)
-            if infos:
-                for info in infos:
-                    proc_label = escape(info.process_name or "-")
-                    fw_suffix = f" [{escape(info.framework)}]" if info.framework else ""
-                    stdout_console.print(
-                        f"  [red]:{port}[/] {proc_label} (PID {info.pid}){fw_suffix}"
-                    )
-            else:
-                stdout_console.print(f"  [green]:{port}[/] free")
+        _render_port_range(port_map, start, end)
 
 
 def _version_callback(value: bool) -> None:
     if value:
-        print(f"portctl {__version__}")
-        raise typer.Exit()
+        print(f"portctl {portctl.__version__}")
+        raise typer.Exit(EXIT_OK)
 
 
 @app.callback(invoke_without_command=True)
@@ -172,8 +286,8 @@ def main(
         return
 
     if limit is not None and limit < 1:
-        stdout_console.print("[red]--limit must be a positive integer.[/]")
-        raise typer.Exit(1)
+        stderr_console.print("[red]--limit must be a positive integer.[/]")
+        raise typer.Exit(EXIT_ERROR)
 
     render_banner(stdout_console)
 
@@ -182,8 +296,8 @@ def main(
             result = scan_ports(show_all=all_ports)
         except ScanAccessDenied:
             render_privilege_hint(stderr_console)
-            stdout_console.print("[red]Cannot enumerate connections. Aborting.[/]")
-            raise typer.Exit(1)
+            stderr_console.print("[red]Cannot enumerate connections. Aborting.[/]")
+            raise typer.Exit(EXIT_PERMISSION_DENIED)
         processes = result.processes
 
         if result.pids_missing:
@@ -199,54 +313,195 @@ def main(
         if limit is not None and limit > 0:
             processes = processes[:limit]
 
-    render_table(stdout_console, processes, total_before_limit=total if limit else None)
+    render_table(
+        stdout_console,
+        processes,
+        total_before_limit=total if limit else None,
+        show_all=all_ports,
+    )
+
+
+def _is_interactive_stdin() -> bool:
+    return sys.stdin is not None and bool(getattr(sys.stdin, "isatty", lambda: False)())
+
+
+def _is_unconditionally_refused(info: ProcessInfo) -> bool:
+    """Return True when kill_process will immediately refuse without signalling."""
+    if info.pid <= 0 or info.pid == os.getpid() or _is_protected_pid(info.pid):
+        return True
+    if _is_protected(info.process_name):
+        return True
+    if info.pid == os.getppid() or info.pid in _get_ancestor_pids():
+        return True
+    if info.status_label == "zombie":
+        return True
+    return False
+
+
+def _will_fail_posix_permission(info: ProcessInfo) -> bool:
+    """Return True on POSIX when a non-root user targets a process owned by another user."""
+    if sys.platform == "win32":
+        return False
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() == 0:
+        return False
+    return is_foreign_owner(info.user)
+
+
+def _confirm_kill_target(
+    info: ProcessInfo,
+    reasons: list[str],
+    *,
+    yes: bool,
+) -> tuple[bool, Optional[str]]:
+    """Confirm killing a target when confirmation is requested or risk signals fire."""
+    if yes:
+        return (True, None)
+
+    proc_name = sanitize_terminal_text(info.process_name or "[unknown]")
+    if reasons:
+        for reason in reasons:
+            stderr_console.print(f"  [yellow]Warning ({proc_name}, PID {info.pid}): {escape(reason)}[/]")
+
+    if not _is_interactive_stdin():
+        return (
+            False,
+            f"Port {info.port} - confirmation required to kill {info.process_name} "
+            f"(PID {info.pid}) in non-interactive mode (pass --yes to confirm)",
+        )
+
+    try:
+        approved = typer.confirm(
+            f"Kill {proc_name} (PID {info.pid}) on port {info.port}?",
+            default=False,
+        )
+    except (typer.Abort, EOFError, KeyboardInterrupt):
+        approved = False
+
+    if not approved:
+        return (
+            False,
+            f"Port {info.port} - skipped {info.process_name} (PID {info.pid}) (cancelled)",
+        )
+    return (True, None)
+
+
+def _status_exit_code(statuses: list[str], *, not_found_is_error: bool = True) -> int:
+    """Map kill/clean/free outcome statuses to a deterministic script exit code."""
+    if "failed" in statuses:
+        return EXIT_ERROR
+    if "permission_denied" in statuses:
+        return EXIT_PERMISSION_DENIED
+    if "skipped" in statuses:
+        return EXIT_REFUSED
+    if not_found_is_error and "not_found" in statuses:
+        return EXIT_NOT_FOUND
+    return EXIT_OK
 
 
 def _kill_all_on_port(
-    infos: list[ProcessInfo], force: bool = False, dry_run: bool = False,
-) -> bool:
-    """Kill all listeners on a port. Returns True if all ports are free.
+    infos: list[ProcessInfo],
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    timeout: float = 3.0,
+    escalate: bool = False,
+    yes: bool = False,
+    confirm: bool = False,
+    handled_pids: Optional[set[int]] = None,
+    treat_recycled_as_failed: bool = False,
+) -> list[str]:
+    """Kill all unique PIDs listening on a port. Returns the list of outcome statuses."""
+    statuses: list[str] = []
+    seen_pids = handled_pids if handled_pids is not None else set()
 
-    "not_found" counts as success — the process already exited, so the port is free.
-    """
-    all_ok = True
     for info in infos:
-        status, message = kill_process(info, force=force, dry_run=dry_run)
+        if info.pid > 0:
+            if info.pid in seen_pids:
+                continue
+            seen_pids.add(info.pid)
+
+        if not dry_run and not _is_unconditionally_refused(info) and not _will_fail_posix_permission(info):
+            risks = kill_risk_reasons(info)
+            if confirm or risks:
+                approved, cancel_msg = _confirm_kill_target(info, risks, yes=yes)
+                if not approved:
+                    render_kill_result(stdout_console, "skipped", cancel_msg or "Skipped")
+                    statuses.append("skipped")
+                    continue
+
+        if timeout == 3.0 and not escalate:
+            status, message = kill_process(info, force=force, dry_run=dry_run)
+        else:
+            status, message = kill_process(
+                info, force=force, dry_run=dry_run, timeout=timeout, escalate=escalate,
+            )
         render_kill_result(stdout_console, status, message)
-        if status not in ("killed", "dry_run", "not_found"):
-            all_ok = False
-    return all_ok
+        if treat_recycled_as_failed and status == "not_found" and "recycled" in message.lower():
+            statuses.append("failed")
+        else:
+            statuses.append(status)
+    return statuses
 
 
 @app.command()
 def kill(
     ports: list[int] = typer.Argument(..., help="Port number(s) to kill"),
-    force: bool = typer.Option(False, "--force", help="Force kill (SIGKILL)"),
+    force: bool = typer.Option(False, "--force", help="Force kill immediately (SIGKILL)"),
+    escalate: bool = typer.Option(
+        False, "--escalate", help="Send SIGTERM, then escalate to SIGKILL if the process does not exit",
+    ),
+    timeout: float = typer.Option(3.0, "--timeout", "-t", help="Seconds to wait for process exit"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without killing"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm risky kills without prompting"),
+    confirm: bool = typer.Option(False, "--confirm", "-i", help="Prompt before killing each process"),
 ) -> None:
     """Kill process(es) listening on the given port(s)."""
     for port in ports:
         _validate_port(port)
+    _validate_timeout(timeout)
+
+    unique_ports = list(dict.fromkeys(ports))
 
     with stdout_console.status("Scanning...", spinner="dots"):
-        port_map = _scan_and_build_map()
+        port_map = _scan_and_build_map(ports=set(unique_ports))
 
-    all_ok = True
-    for port in ports:
+    statuses: list[str] = []
+    handled_pids: set[int] = set()
+    for port in unique_ports:
         infos = port_map.get(port)
         if not infos:
             render_kill_result(stdout_console, "not_found", f"Port {port} - no process found")
+            statuses.append("not_found")
             continue
-        if not _kill_all_on_port(infos, force=force, dry_run=dry_run):
-            all_ok = False
+        statuses.extend(
+            _kill_all_on_port(
+                infos,
+                force=force,
+                dry_run=dry_run,
+                timeout=timeout,
+                escalate=escalate,
+                yes=yes,
+                confirm=confirm,
+                handled_pids=handled_pids,
+            )
+        )
 
-    if not all_ok:
-        raise typer.Exit(1)
+    code = _status_exit_code(statuses, not_found_is_error=True)
+    if code != EXIT_OK:
+        raise typer.Exit(code)
 
 
 @app.command()
 def free(
     ports: list[int] = typer.Argument(..., help="Port(s) to free"),
+    force: bool = typer.Option(False, "--force", help="Force kill immediately (SIGKILL)"),
+    escalate: bool = typer.Option(
+        False, "--escalate", help="Send SIGTERM, then escalate to SIGKILL if needed",
+    ),
+    timeout: float = typer.Option(3.0, "--timeout", "-t", help="Seconds to wait for process exit"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without killing or running command"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm risky kills without prompting"),
 ) -> None:
     """Free port(s) by killing their processes, then optionally run a command.
 
@@ -255,37 +510,58 @@ def free(
     """
     for port in ports:
         _validate_port(port)
+    _validate_timeout(timeout)
 
-    remaining = _get_remaining_args()
+    remaining = _consume_remaining_args()
+    unique_ports = list(dict.fromkeys(ports))
 
     with stdout_console.status("Scanning...", spinner="dots"):
-        port_map = _scan_and_build_map()
+        port_map = _scan_and_build_map(ports=set(unique_ports))
 
-    all_freed = True
-    for port in ports:
+    statuses: list[str] = []
+    handled_pids: set[int] = set()
+    for port in unique_ports:
         infos = port_map.get(port)
         if not infos:
             stdout_console.print(f"  [dim]Port {port} is already free[/]")
             continue
-        if not _kill_all_on_port(infos):
-            all_freed = False
+        statuses.extend(
+            _kill_all_on_port(
+                infos,
+                force=force,
+                dry_run=dry_run,
+                timeout=timeout,
+                escalate=escalate,
+                yes=yes,
+                handled_pids=handled_pids,
+                treat_recycled_as_failed=True,
+            )
+        )
+
+    free_code = _status_exit_code(statuses, not_found_is_error=False)
 
     if remaining:
-        if not all_freed:
-            stdout_console.print("[yellow]  Not all ports were freed. Skipping command.[/]")
-            raise typer.Exit(1)
+        if dry_run:
+            cmd_display = format_command(remaining) or " ".join(remaining)
+            stdout_console.print(f"  [cyan]~[/] Would run: {escape(sanitize_terminal_text(cmd_display))}")
+            if free_code != EXIT_OK:
+                raise typer.Exit(free_code)
+            return
+        if free_code != EXIT_OK:
+            stderr_console.print("[yellow]  Not all ports were freed. Skipping command.[/]")
+            raise typer.Exit(free_code)
         cmd_display = format_command(remaining) or " ".join(remaining)
-        stdout_console.print(f"  [dim]Running: {escape(cmd_display)}[/]")
+        stdout_console.print(f"  [dim]Running: {escape(sanitize_terminal_text(cmd_display))}[/]")
         try:
             result = subprocess.run(remaining)
         except OSError as e:
-            stdout_console.print(f"  [red]Failed to run command: {escape(str(e))}[/]")
-            raise typer.Exit(1)
+            stderr_console.print(f"  [red]Failed to run command: {escape(sanitize_terminal_text(str(e)))}[/]")
+            raise typer.Exit(EXIT_ERROR)
         if result.returncode != 0:
-            stdout_console.print(f"  [yellow]Command exited with code {result.returncode}[/]")
+            stderr_console.print(f"  [yellow]Command exited with code {result.returncode}[/]")
             raise typer.Exit(result.returncode)
-    elif not all_freed:
-        raise typer.Exit(1)
+    elif free_code != EXIT_OK:
+        raise typer.Exit(free_code)
 
 
 @app.command()
@@ -297,26 +573,43 @@ def cmd(
     _validate_port(port)
 
     with stdout_console.status("Scanning...", spinner="dots"):
-        port_map = _scan_and_build_map()
+        port_map = _scan_and_build_map(ports={port})
         infos = port_map.get(port)
 
     if not infos:
-        stdout_console.print(f"[dim]No process found on port {port}.[/]")
-        raise typer.Exit(1)
+        stderr_console.print(f"[dim]No process found on port {port}.[/]")
+        raise typer.Exit(EXIT_NOT_FOUND)
 
-    info = infos[0]
-    command = format_command(info.cmdline)
-    if not command:
-        stdout_console.print(f"[dim]Could not read command for PID {info.pid}.[/]")
-        raise typer.Exit(1)
+    commands: list[str] = []
+    seen_pids: set[int] = set()
+    saw_inaccessible = False
+    for info in infos:
+        if info.pid > 0:
+            if info.pid in seen_pids:
+                continue
+            seen_pids.add(info.pid)
+        command = format_command(info.cmdline)
+        if command:
+            commands.append(command)
+        elif info.pid == 0 or info.process_name == "[access denied]":
+            saw_inaccessible = True
 
-    print(command)
+    if not commands:
+        if saw_inaccessible:
+            stderr_console.print(f"[red]Permission denied reading command on port {port}.[/]")
+            raise typer.Exit(EXIT_PERMISSION_DENIED)
+        stderr_console.print(f"[dim]Could not read command for PID {infos[0].pid}.[/]")
+        raise typer.Exit(EXIT_ERROR)
+
+    output = "\n".join(commands)
+    print(output)
 
     if copy:
-        if copy_to_clipboard(command):
-            stdout_console.print("[dim]Copied to clipboard.[/]")
+        if copy_to_clipboard(output):
+            stderr_console.print("[dim]Copied to clipboard.[/]")
         else:
-            stdout_console.print("[yellow]Clipboard not available.[/]")
+            stderr_console.print("[yellow]Clipboard not available.[/]")
+            raise typer.Exit(EXIT_ERROR)
 
 
 @app.command(name="open")
@@ -326,7 +619,15 @@ def open_port(
     """Open localhost:<port> in the default browser."""
     _validate_port(port)
     url = f"http://localhost:{port}"
-    webbrowser.open(url)
+    wb = _get_webbrowser()
+    try:
+        opened = wb.open(url)
+    except Exception as e:
+        stderr_console.print(f"  [red]Failed to open browser: {escape(sanitize_terminal_text(str(e)))}[/]")
+        raise typer.Exit(EXIT_ERROR)
+    if not opened:
+        stderr_console.print(f"  [yellow]Could not open browser for {url}.[/]")
+        raise typer.Exit(EXIT_ERROR)
     stdout_console.print(f"  Opened {url}")
 
 
@@ -341,44 +642,95 @@ def copy_url(
         stdout_console.print(f"  Copied {url}")
     else:
         stdout_console.print(f"  {url}")
-        stdout_console.print("  [yellow]Clipboard not available.[/]")
+        stderr_console.print("  [yellow]Clipboard not available.[/]")
+        raise typer.Exit(EXIT_ERROR)
 
 
 @app.command()
 def clean(
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without killing"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm killing targets without prompting"),
+    force: bool = typer.Option(False, "--force", help="Force kill immediately (SIGKILL)"),
+    escalate: bool = typer.Option(
+        False, "--escalate", help="Send SIGTERM, then escalate to SIGKILL if needed",
+    ),
+    timeout: float = typer.Option(3.0, "--timeout", "-t", help="Seconds to wait for process exit"),
 ) -> None:
     """Kill orphaned and zombie dev processes."""
+    _validate_timeout(timeout)
+
     with stdout_console.status("Scanning...", spinner="dots"):
         try:
             result = scan_ports(show_all=False)
         except ScanAccessDenied:
             render_privilege_hint(stderr_console)
-            stdout_console.print("[red]Cannot enumerate connections. Aborting.[/]")
-            raise typer.Exit(1)
+            stderr_console.print("[red]Cannot enumerate connections. Aborting.[/]")
+            raise typer.Exit(EXIT_PERMISSION_DENIED)
         if result.pids_missing:
             render_privilege_hint(stderr_console)
-        targets = [p for p in result.processes if p.status_label in ("orphaned", "zombie")]
+
+        # Deduplicate targets by PID while collecting all ports per PID for display
+        raw_targets = [p for p in result.processes if p.status_label in ("orphaned", "zombie")]
+        targets: list[ProcessInfo] = []
+        ports_by_pid: dict[int, list[int]] = {}
+        for p in raw_targets:
+            if p.pid > 0:
+                if p.pid not in ports_by_pid:
+                    ports_by_pid[p.pid] = [p.port]
+                    targets.append(p)
+                elif p.port not in ports_by_pid[p.pid]:
+                    ports_by_pid[p.pid].append(p.port)
+            else:
+                targets.append(p)
 
     if not targets:
         stdout_console.print("[dim]No orphaned or zombie processes found.[/]")
         return
 
-    all_ok = True
-    for info in targets:
-        status, message = kill_process(info, force=False, dry_run=dry_run)
-        render_kill_result(stdout_console, status, message)
-        if status not in ("killed", "dry_run", "not_found"):
-            all_ok = False
+    if not dry_run and not yes:
+        stderr_console.print(f"[yellow]Found {len(targets)} orphaned/zombie process(es):[/]")
+        for info in targets:
+            port_list = ", ".join(f":{p}" for p in ports_by_pid.get(info.pid, [info.port]))
+            owner = f", user {sanitize_terminal_text(info.user)}" if info.user else ""
+            name = sanitize_terminal_text(info.process_name or "[unknown]")
+            stderr_console.print(
+                f"  {port_list}  {escape(name)} (PID {info.pid}, {escape(info.status_label)}{escape(owner)})"
+            )
+        if not _is_interactive_stdin():
+            stderr_console.print(
+                "[yellow]Refusing to kill without confirmation in non-interactive mode. "
+                "Pass --yes to proceed or --dry-run to preview.[/]"
+            )
+            raise typer.Exit(EXIT_REFUSED)
+        try:
+            approved = typer.confirm(f"Kill {len(targets)} process(es)?", default=False)
+        except (typer.Abort, EOFError, KeyboardInterrupt):
+            approved = False
+        if not approved:
+            stderr_console.print("[dim]Aborted.[/]")
+            raise typer.Exit(EXIT_REFUSED)
 
-    if not all_ok:
-        raise typer.Exit(1)
+    statuses: list[str] = []
+    for info in targets:
+        if timeout == 3.0 and not escalate:
+            status, message = kill_process(info, force=force, dry_run=dry_run)
+        else:
+            status, message = kill_process(
+                info, force=force, dry_run=dry_run, timeout=timeout, escalate=escalate,
+            )
+        render_kill_result(stdout_console, status, message)
+        statuses.append(status)
+
+    code = _status_exit_code(statuses, not_found_is_error=False)
+    if code != EXIT_OK:
+        raise typer.Exit(code)
 
 
 @app.command()
 def update() -> None:
     """Update portctl to the latest version."""
-    stderr_console.print(f"[dim]Current version: {__version__}[/dim]")
+    current_version = portctl.__version__
+    stderr_console.print(f"[dim]Current version: {current_version}[/dim]")
     stderr_console.print("[dim]Checking for updates...[/dim]")
 
     try:
@@ -386,34 +738,44 @@ def update() -> None:
             [sys.executable, "-m", "pip", "install", "--upgrade", "portctl"],
             capture_output=True,
             text=True,
+            timeout=120,
         )
     except Exception as e:
-        stderr_console.print(f"[red]Update failed: {escape(str(e))}[/red]")
-        raise typer.Exit(1)
+        stderr_console.print(f"[red]Update failed: {escape(sanitize_terminal_text(str(e)))}[/red]")
+        raise typer.Exit(EXIT_ERROR)
 
     if result.returncode != 0:
-        stderr_console.print(f"[red]Update failed:[/red]\n{escape(result.stderr)}")
-        raise typer.Exit(1)
+        err_text = result.stderr.strip() or result.stdout.strip()
+        stderr_console.print(f"[red]Update failed:[/red]\n{escape(sanitize_terminal_text(err_text))}")
+        raise typer.Exit(EXIT_ERROR)
 
     if (
         "successfully installed" not in result.stdout.lower()
         and "already satisfied" in result.stdout.lower()
     ):
-        stdout_console.print(f"[green]Already up to date ({__version__}).[/green]")
+        stdout_console.print(f"[green]Already up to date ({current_version}).[/green]")
     else:
         try:
             ver_result = subprocess.run(
                 [sys.executable, "-c", "from portctl import __version__; print(__version__)"],
                 capture_output=True,
                 text=True,
+                timeout=10,
             )
             new_ver = ver_result.stdout.strip() or "unknown"
         except Exception:
             new_ver = "unknown"
-        if new_ver == __version__:
-            stdout_console.print(f"[green]Already up to date ({__version__}).[/green]")
+        if new_ver == current_version:
+            stdout_console.print(f"[green]Already up to date ({current_version}).[/green]")
         else:
-            stdout_console.print(f"[green]Updated: {__version__} -> {new_ver}[/green]")
+            stdout_console.print(f"[green]Updated: {current_version} -> {new_ver}[/green]")
+
+
+def _consume_remaining_args() -> list[str]:
+    global _trailing_command
+    args = list(_trailing_command)
+    _trailing_command = []
+    return args
 
 
 def _get_remaining_args() -> list[str]:
@@ -422,17 +784,16 @@ def _get_remaining_args() -> list[str]:
 
 _SUBCOMMANDS = {"kill", "free", "cmd", "open", "copy", "clean", "update", "--help", "-h", "--version", "-v"}
 
-# Stores args after "--" stripped before typer parses (for `free` command)
+# Stores args after "--" stripped before typer parses (for `free` command only)
 _trailing_command: list[str] = []
 
 
 def _cli_entry() -> None:
-    """Entry point — intercept port/range args and strip trailing commands before typer parses."""
+    """Entry point — intercept port/range args and strip trailing commands for `free`."""
     global _trailing_command
 
-    # Strip everything after "--" so typer doesn't choke on non-integer args
-    # (e.g. "portctl free 3000 -- npm start")
-    if "--" in sys.argv:
+    # Only strip "--" trailing commands for `portctl free ... -- <cmd>`
+    if len(sys.argv) >= 2 and sys.argv[1] == "free" and "--" in sys.argv:
         idx = sys.argv.index("--")
         _trailing_command = sys.argv[idx + 1:]
         sys.argv = sys.argv[:idx]
@@ -442,17 +803,18 @@ def _cli_entry() -> None:
     args = sys.argv[1:]
     if len(args) == 1:
         first = args[0]
-        if first not in _SUBCOMMANDS and not first.startswith("-"):
-            # If it looks like a port/range (digits, maybe a dash), handle it
-            if re.match(r"^\d+(-\d+)?$", first):
-                parsed = _parse_port_target(first)
-                if parsed is not None:
-                    _handle_port_target(first)
-                    return
-                # Looks like a port/range but invalid — show a clear error
-                stdout_console.print(f"[red]Invalid port or range: {escape(first)}[/]")
-                raise SystemExit(1)
-    app()
+        if first not in _SUBCOMMANDS and _PORT_LIKE_RE.match(first):
+            parsed = _parse_port_target(first)
+            if parsed is not None:
+                _handle_port_target(first)
+                return
+            stderr_console.print(f"[red]Invalid port or range: {escape(sanitize_terminal_text(first))}[/]")
+            raise SystemExit(EXIT_ERROR)
+
+    try:
+        app()
+    finally:
+        _trailing_command = []
 
 
 if __name__ == "__main__":

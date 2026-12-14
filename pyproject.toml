@@ -36,8 +36,8 @@ Repository = "https://github.com/mubbie/portctl"
 Issues = "https://github.com/mubbie/portctl/issues"
 
 [project.scripts]
-portctl = "portctl.cli:_cli_entry"
-pctl = "portctl.cli:_cli_entry"
+portctl = "portctl._entry:main"
+pctl = "portctl._entry:main"
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff", "mypy"]
