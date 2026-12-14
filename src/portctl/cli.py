@@ -11,6 +11,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from portctl import __version__
 from portctl.display import (
@@ -60,17 +61,23 @@ def _matches_filter(proc: ProcessInfo, filters: list[str]) -> bool:
     return any(f.lower() in searchable for f in filters)
 
 
+def _validate_port(port: int) -> None:
+    if not (1 <= port <= 65535):
+        stdout_console.print(f"[red]Invalid port: {port} (must be between 1 and 65535)[/]")
+        raise typer.Exit(1)
+
+
 def _parse_port_target(s: str) -> tuple[str, int, int] | None:
     s = s.strip()
     m = re.match(r"^(\d+)-(\d+)$", s)
     if m:
         start, end = int(m.group(1)), int(m.group(2))
-        if 0 <= start <= end <= 65535:
+        if 1 <= start <= end <= 65535:
             return ("range", start, end)
         return None
     try:
         port = int(s)
-        if 0 <= port <= 65535:
+        if 1 <= port <= 65535:
             return ("single", port, port)
     except ValueError:
         pass
@@ -100,7 +107,7 @@ def _scan_and_build_map() -> dict[int, list[ProcessInfo]]:
 def _handle_port_target(target: str) -> None:
     parsed = _parse_port_target(target)
     if parsed is None:
-        stdout_console.print(f"[red]Invalid port or range: {target}[/]")
+        stdout_console.print(f"[red]Invalid port or range: {escape(target)}[/]")
         raise typer.Exit(1)
 
     kind, start, end = parsed
@@ -113,18 +120,19 @@ def _handle_port_target(target: str) -> None:
         if not infos:
             render_check_result(stdout_console, start, None)
         else:
-            info = infos[0]
-            git_branch = get_git_branch(info.cwd)
-            tree = get_process_tree(info.pid)
-            render_inspect(stdout_console, info, git_branch, tree)
+            for info in infos:
+                git_branch = get_git_branch(info.cwd)
+                tree = get_process_tree(info.pid)
+                render_inspect(stdout_console, info, git_branch, tree)
     else:
         for port in range(start, end + 1):
             infos = port_map.get(port)
             if infos:
                 for info in infos:
+                    proc_label = escape(info.process_name or "-")
+                    fw_suffix = f" [{escape(info.framework)}]" if info.framework else ""
                     stdout_console.print(
-                        f"  [red]:{port}[/] {info.process_name} (PID {info.pid})"
-                        + (f" [{info.framework}]" if info.framework else "")
+                        f"  [red]:{port}[/] {proc_label} (PID {info.pid}){fw_suffix}"
                     )
             else:
                 stdout_console.print(f"  [green]:{port}[/] free")
@@ -162,6 +170,10 @@ def main(
     """
     if ctx.invoked_subcommand is not None:
         return
+
+    if limit is not None and limit < 1:
+        stdout_console.print("[red]--limit must be a positive integer.[/]")
+        raise typer.Exit(1)
 
     render_banner(stdout_console)
 
@@ -213,15 +225,23 @@ def kill(
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without killing"),
 ) -> None:
     """Kill process(es) listening on the given port(s)."""
+    for port in ports:
+        _validate_port(port)
+
     with stdout_console.status("Scanning...", spinner="dots"):
         port_map = _scan_and_build_map()
 
+    all_ok = True
     for port in ports:
         infos = port_map.get(port)
         if not infos:
             render_kill_result(stdout_console, "not_found", f"Port {port} - no process found")
             continue
-        _kill_all_on_port(infos, force=force, dry_run=dry_run)
+        if not _kill_all_on_port(infos, force=force, dry_run=dry_run):
+            all_ok = False
+
+    if not all_ok:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -233,6 +253,9 @@ def free(
     \b
     Usage: portctl free 3000 -- npm start
     """
+    for port in ports:
+        _validate_port(port)
+
     remaining = _get_remaining_args()
 
     with stdout_console.status("Scanning...", spinner="dots"):
@@ -250,12 +273,19 @@ def free(
     if remaining:
         if not all_freed:
             stdout_console.print("[yellow]  Not all ports were freed. Skipping command.[/]")
-        else:
-            cmd_display = format_command(remaining) or " ".join(remaining)
-            stdout_console.print(f"  [dim]Running: {cmd_display}[/]")
+            raise typer.Exit(1)
+        cmd_display = format_command(remaining) or " ".join(remaining)
+        stdout_console.print(f"  [dim]Running: {escape(cmd_display)}[/]")
+        try:
             result = subprocess.run(remaining)
-            if result.returncode != 0:
-                stdout_console.print(f"  [yellow]Command exited with code {result.returncode}[/]")
+        except OSError as e:
+            stdout_console.print(f"  [red]Failed to run command: {escape(str(e))}[/]")
+            raise typer.Exit(1)
+        if result.returncode != 0:
+            stdout_console.print(f"  [yellow]Command exited with code {result.returncode}[/]")
+            raise typer.Exit(result.returncode)
+    elif not all_freed:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -264,6 +294,8 @@ def cmd(
     copy: bool = typer.Option(False, "--copy", help="Copy command to clipboard"),
 ) -> None:
     """Show the startup command for a port's process."""
+    _validate_port(port)
+
     with stdout_console.status("Scanning...", spinner="dots"):
         port_map = _scan_and_build_map()
         infos = port_map.get(port)
@@ -278,7 +310,7 @@ def cmd(
         stdout_console.print(f"[dim]Could not read command for PID {info.pid}.[/]")
         raise typer.Exit(1)
 
-    stdout_console.print(command)
+    print(command)
 
     if copy:
         if copy_to_clipboard(command):
@@ -292,6 +324,7 @@ def open_port(
     port: int = typer.Argument(..., help="Port number to open in browser"),
 ) -> None:
     """Open localhost:<port> in the default browser."""
+    _validate_port(port)
     url = f"http://localhost:{port}"
     webbrowser.open(url)
     stdout_console.print(f"  Opened {url}")
@@ -302,6 +335,7 @@ def copy_url(
     port: int = typer.Argument(..., help="Port number"),
 ) -> None:
     """Copy localhost:<port> URL to clipboard."""
+    _validate_port(port)
     url = f"http://localhost:{port}"
     if copy_to_clipboard(url):
         stdout_console.print(f"  Copied {url}")
@@ -322,15 +356,23 @@ def clean(
             render_privilege_hint(stderr_console)
             stdout_console.print("[red]Cannot enumerate connections. Aborting.[/]")
             raise typer.Exit(1)
+        if result.pids_missing:
+            render_privilege_hint(stderr_console)
         targets = [p for p in result.processes if p.status_label in ("orphaned", "zombie")]
 
     if not targets:
         stdout_console.print("[dim]No orphaned or zombie processes found.[/]")
         return
 
+    all_ok = True
     for info in targets:
         status, message = kill_process(info, force=False, dry_run=dry_run)
         render_kill_result(stdout_console, status, message)
+        if status not in ("killed", "dry_run", "not_found"):
+            all_ok = False
+
+    if not all_ok:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -346,14 +388,17 @@ def update() -> None:
             text=True,
         )
     except Exception as e:
-        stderr_console.print(f"[red]Update failed: {e}[/red]")
+        stderr_console.print(f"[red]Update failed: {escape(str(e))}[/red]")
         raise typer.Exit(1)
 
     if result.returncode != 0:
-        stderr_console.print(f"[red]Update failed:[/red]\n{result.stderr}")
+        stderr_console.print(f"[red]Update failed:[/red]\n{escape(result.stderr)}")
         raise typer.Exit(1)
 
-    if "already satisfied" in result.stdout.lower():
+    if (
+        "successfully installed" not in result.stdout.lower()
+        and "already satisfied" in result.stdout.lower()
+    ):
         stdout_console.print(f"[green]Already up to date ({__version__}).[/green]")
     else:
         try:
@@ -362,10 +407,13 @@ def update() -> None:
                 capture_output=True,
                 text=True,
             )
-            new_ver = ver_result.stdout.strip()
+            new_ver = ver_result.stdout.strip() or "unknown"
         except Exception:
             new_ver = "unknown"
-        stdout_console.print(f"[green]Updated: {__version__} -> {new_ver}[/green]")
+        if new_ver == __version__:
+            stdout_console.print(f"[green]Already up to date ({__version__}).[/green]")
+        else:
+            stdout_console.print(f"[green]Updated: {__version__} -> {new_ver}[/green]")
 
 
 def _get_remaining_args() -> list[str]:
@@ -392,7 +440,7 @@ def _cli_entry() -> None:
         _trailing_command = []
 
     args = sys.argv[1:]
-    if args:
+    if len(args) == 1:
         first = args[0]
         if first not in _SUBCOMMANDS and not first.startswith("-"):
             # If it looks like a port/range (digits, maybe a dash), handle it
@@ -402,7 +450,7 @@ def _cli_entry() -> None:
                     _handle_port_target(first)
                     return
                 # Looks like a port/range but invalid — show a clear error
-                stdout_console.print(f"[red]Invalid port or range: {first}[/]")
+                stdout_console.print(f"[red]Invalid port or range: {escape(first)}[/]")
                 raise SystemExit(1)
     app()
 

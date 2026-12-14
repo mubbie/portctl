@@ -7,6 +7,7 @@ from typing import Optional
 
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -74,7 +75,7 @@ def _styled_framework(name: Optional[str]) -> str:
     if not style:
         base = name.split("(")[0].strip() if "(" in name else name
         style = FRAMEWORK_STYLES.get(base, "white")
-    return f"[{style}]{name}[/]"
+    return f"[{style}]{escape(name)}[/]"
 
 
 def _styled_bind(scope: str) -> str:
@@ -82,7 +83,7 @@ def _styled_bind(scope: str) -> str:
         return "[dim green]local[/]"
     if scope == "public":
         return "[yellow]public[/]"
-    return f"[dim]{scope}[/]"
+    return f"[dim]{escape(scope)}[/]"
 
 
 def render_banner(console: Console) -> None:
@@ -112,7 +113,7 @@ def render_table(
     if not processes:
         console.print("[dim]No listening ports found.[/]")
         console.print()
-        console.print("[dim]  Run [bold]portctl --all[/dim] to include system ports[/]")
+        console.print("[dim]  Run [bold]portctl --all[/bold] to include system ports[/dim]")
         return
 
     has_project = any(p.project_name for p in processes)
@@ -134,18 +135,18 @@ def render_table(
     for p in processes:
         row: list[str] = [
             f":{p.port}",
-            p.process_name or f"[dim]{_DASH}[/]",
+            escape(p.process_name) if p.process_name else f"[dim]{_DASH}[/]",
             str(p.pid),
         ]
         if has_project:
-            row.append(p.project_name or f"[dim]{_DASH}[/]")
+            row.append(escape(p.project_name) if p.project_name else f"[dim]{_DASH}[/]")
         if has_framework:
             row.append(_styled_framework(p.framework))
         row.extend([
             format_uptime(p.uptime_seconds),
             format_memory(p.memory_bytes),
             _styled_bind(p.bind_scope),
-            STATUS_MARKUP.get(p.status_label, p.status_label),
+            STATUS_MARKUP.get(p.status_label, escape(p.status_label)),
         ])
         table.add_row(*row)
 
@@ -180,24 +181,24 @@ def render_inspect(
     if info.create_time:
         started = datetime.fromtimestamp(info.create_time).strftime("%Y-%m-%d %H:%M:%S")
 
-    cmd_str = format_command(info.cmdline) or d
+    cmd_str = escape(format_command(info.cmdline) or d)
 
     lines = [
-        f"[bold]Process[/]     {info.process_name or d}",
+        f"[bold]Process[/]     {escape(info.process_name) if info.process_name else d}",
         f"[bold]PID[/]         {info.pid}",
-        f"[bold]Status[/]      {STATUS_MARKUP.get(info.status_label, info.status_label)}",
+        f"[bold]Status[/]      {STATUS_MARKUP.get(info.status_label, escape(info.status_label))}",
         f"[bold]Framework[/]   {_styled_framework(info.framework)}",
         f"[bold]Memory[/]      {format_memory(info.memory_bytes)}",
         f"[bold]Uptime[/]      {format_uptime(info.uptime_seconds)}",
         f"[bold]Started[/]     {started}",
-        f"[bold]Bind[/]        {_styled_bind(info.bind_scope)} [dim]({info.bind_address})[/]",
+        f"[bold]Bind[/]        {_styled_bind(info.bind_scope)} [dim]({escape(info.bind_address)})[/]",
         f"[bold]Command[/]     {cmd_str}",
     ]
 
     lines.append("")
-    lines.append(f"[bold]Directory[/]   {info.cwd or d}")
-    lines.append(f"[bold]Project[/]     {info.project_name or d}")
-    lines.append(f"[bold]Git Branch[/]  {git_branch or d}")
+    lines.append(f"[bold]Directory[/]   {escape(info.cwd) if info.cwd else d}")
+    lines.append(f"[bold]Project[/]     {escape(info.project_name) if info.project_name else d}")
+    lines.append(f"[bold]Git Branch[/]  {escape(git_branch) if git_branch else d}")
 
     if process_tree:
         lines.append("")
@@ -206,7 +207,7 @@ def render_inspect(
             arrow = "->" if _USE_ASCII else "\u2192"
             branch = "+-" if _USE_ASCII else "\u2514\u2500"
             prefix = arrow if i == 0 else f"{'  ' * (i - 1)}  {branch}"
-            lines.append(f"  {prefix} {name} ({pid})")
+            lines.append(f"  {prefix} {escape(name)} ({pid})")
 
     console.print(Panel(
         "\n".join(lines),
@@ -228,11 +229,11 @@ def render_check_result(console: Console, port: int, info: ProcessInfo | None) -
         console.print(f"  [green]{_CHECK}[/] Port {port} is available")
     else:
         console.print(f"  [red]{_CROSS}[/] Port {port} is in use")
-        console.print(f"    Process: {info.process_name} (PID {info.pid})")
+        console.print(f"    Process: {escape(info.process_name or _DASH)} (PID {info.pid})")
         if info.project_name:
-            console.print(f"    Project: {info.project_name}")
+            console.print(f"    Project: {escape(info.project_name)}")
         if info.framework:
-            console.print(f"    Framework: {info.framework}")
+            console.print(f"    Framework: {escape(info.framework)}")
         console.print(f"    Uptime: {format_uptime(info.uptime_seconds)}")
         console.print(f"    Run [bold]portctl kill {port}[/] to free it")
 
@@ -246,4 +247,4 @@ def render_kill_result(console: Console, status: str, message: str) -> None:
         "failed": f"[red]{_CROSS}[/]",
     }
     icon = icons.get(status, " ")
-    console.print(f"  {icon} {message}")
+    console.print(f"  {icon} {escape(message)}")

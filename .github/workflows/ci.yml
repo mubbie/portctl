@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install ruff mypy
-      - run: ruff check src/
+      - run: ruff check src/ tests/
       - run: mypy src/portctl/ --ignore-missing-imports
 
   test:
@@ -28,17 +28,18 @@ jobs:
           - macos-latest
           - windows-latest
           - windows-11-arm
-        python-version: ["3.9", "3.12", "3.13"]
+        python-version: ["3.10", "3.12", "3.13"]
         exclude:
           - os: windows-11-arm
-            python-version: "3.9"
+            python-version: "3.10"
           - os: ubuntu-24.04-arm
-            python-version: "3.9"
+            python-version: "3.10"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e .
+      - run: pip install -e ".[dev]"
+      - run: pytest
       - run: portctl --version
       - run: portctl --help

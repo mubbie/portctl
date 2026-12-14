@@ -177,7 +177,7 @@ portctl clean --dry-run    # Preview without killing
 - **Cross-platform** - works on macOS, Linux, and Windows
 - **Framework detection** - identifies Next.js, Vite, Django, FastAPI, Flask, Express, and 20+ others
 - **Project detection** - finds project root and name from package.json, pyproject.toml, Cargo.toml, etc.
-- **Smart filtering** -shows only dev processes by default, use `--all` for everything
+- **Smart filtering** - shows only dev processes by default, use `--all` for everything
 - **Protected processes** - refuses to kill system-critical processes (systemd, lsass, etc.)
 - **Git branch** - shows which branch each process is running from
 
