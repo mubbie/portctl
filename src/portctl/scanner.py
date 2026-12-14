@@ -88,7 +88,7 @@ def get_process_info(pid: int, port: int, bind_ip: str) -> Optional[ProcessInfo]
     username = _safe_proc_attr(proc, "username")
 
     memory_bytes = memory_info.rss if memory_info else 0
-    uptime = (time.time() - create_time) if create_time else 0
+    uptime = max(0.0, time.time() - create_time) if create_time else 0
 
     project_root = find_project_root(cwd)
     project_name = project_name_from_root(project_root)
@@ -150,6 +150,8 @@ def scan_ports(show_all: bool = False) -> ScanResult:
     pids_missing = False
 
     for conn in listening:
+        if not conn.laddr:
+            continue
         port = conn.laddr.port
         pid = conn.pid
         bind_ip = conn.laddr.ip
@@ -183,7 +185,8 @@ def get_git_branch(cwd: Optional[str]) -> Optional[str]:
             capture_output=True, text=True, timeout=3,
         )
         if result.returncode == 0:
-            return result.stdout.strip()
+            branch = result.stdout.strip()
+            return branch or None
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         pass
     return None
@@ -191,14 +194,20 @@ def get_git_branch(cwd: Optional[str]) -> Optional[str]:
 
 def get_process_tree(pid: int, max_depth: int = 8) -> list[tuple[int, str]]:
     """Walk up the parent chain. Returns [(pid, name), ...] from child to root."""
+    if pid <= 0:
+        return []
     tree: list[tuple[int, str]] = []
+    seen: set[int] = set()
     current_pid = pid
     for _ in range(max_depth):
+        if current_pid in seen:
+            break
+        seen.add(current_pid)
         try:
             proc = psutil.Process(current_pid)
             tree.append((current_pid, proc.name()))
             parent_pid = proc.ppid()
-            if parent_pid is None or parent_pid == 0 or parent_pid == current_pid:
+            if parent_pid is None or parent_pid <= 0 or parent_pid == current_pid:
                 break
             current_pid = parent_pid
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):

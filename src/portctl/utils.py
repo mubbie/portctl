@@ -74,16 +74,17 @@ def copy_to_clipboard(text: str) -> bool:
         elif sys.platform == "win32":
             subprocess.run(["clip"], input=text.encode(), timeout=5, check=True)
         else:
-            try:
-                subprocess.run(
-                    ["xclip", "-selection", "clipboard"],
-                    input=text.encode(), timeout=5, check=True,
-                )
-            except FileNotFoundError:
-                subprocess.run(
-                    ["xsel", "--clipboard", "--input"],
-                    input=text.encode(), timeout=5, check=True,
-                )
+            for cmd in (
+                ["xclip", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--input"],
+                ["wl-copy"],
+            ):
+                try:
+                    subprocess.run(cmd, input=text.encode(), timeout=5, check=True)
+                    return True
+                except FileNotFoundError:
+                    continue
+            return False
         return True
-    except (FileNotFoundError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
+    except (FileNotFoundError, subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
         return False

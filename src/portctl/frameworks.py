@@ -33,11 +33,17 @@ def find_project_root(cwd: Optional[str]) -> Optional[Path]:
     """Walk up from cwd looking for a project marker. Cached by cwd string."""
     if not cwd:
         return None
-    path = Path(cwd).resolve()
+    try:
+        path = Path(cwd).resolve()
+    except OSError:
+        return None
     for _ in range(MAX_WALK_DEPTH):
         for marker in PROJECT_MARKERS:
-            if (path / marker).exists():
-                return path
+            try:
+                if (path / marker).exists():
+                    return path
+            except OSError:
+                continue
         parent = path.parent
         if parent == path:
             break
@@ -170,15 +176,18 @@ PACKAGE_JSON_FRAMEWORKS: list[tuple[str, str]] = [
 ]
 
 
-# pyproject.toml dependency keywords -> framework (substring match on file content)
-PYPROJECT_FRAMEWORKS: list[tuple[str, str]] = [
-    ("fastapi", "FastAPI"),
-    ("django", "Django"),
-    ("flask", "Flask"),
-    ("starlette", "Starlette"),
-    ("tornado", "Tornado"),
-    ("sanic", "Sanic"),
-    ("aiohttp", "aiohttp"),
+# pyproject.toml dependency keywords -> framework (case-insensitive word match)
+PYPROJECT_FRAMEWORKS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(rf"\b{re.escape(kw)}\b", re.IGNORECASE), fw)
+    for kw, fw in [
+        ("fastapi", "FastAPI"),
+        ("django", "Django"),
+        ("flask", "Flask"),
+        ("starlette", "Starlette"),
+        ("tornado", "Tornado"),
+        ("sanic", "Sanic"),
+        ("aiohttp", "aiohttp"),
+    ]
 ]
 
 
@@ -188,11 +197,18 @@ def _detect_from_project(project_root_str: str) -> Optional[str]:
     project_root = Path(project_root_str)
 
     for config_file, framework in CONFIG_FILE_FRAMEWORKS.items():
-        if (project_root / config_file).exists():
-            return framework
+        try:
+            if (project_root / config_file).exists():
+                return framework
+        except OSError:
+            continue
 
     pkg_json = project_root / "package.json"
-    if pkg_json.exists():
+    try:
+        has_pkg_json = pkg_json.exists()
+    except OSError:
+        has_pkg_json = False
+    if has_pkg_json:
         try:
             data = json.loads(pkg_json.read_text(encoding="utf-8"))
             all_deps: dict[str, str] = {}
@@ -210,11 +226,15 @@ def _detect_from_project(project_root_str: str) -> Optional[str]:
 
     # Python projects: check pyproject.toml dependencies for known frameworks
     pyproject = project_root / "pyproject.toml"
-    if pyproject.exists():
+    try:
+        has_pyproject = pyproject.exists()
+    except OSError:
+        has_pyproject = False
+    if has_pyproject:
         try:
             content = pyproject.read_text(encoding="utf-8")
-            for keyword, framework in PYPROJECT_FRAMEWORKS:
-                if keyword in content:
+            for pattern, framework in PYPROJECT_FRAMEWORKS:
+                if pattern.search(content):
                     return framework
         except OSError:
             pass
