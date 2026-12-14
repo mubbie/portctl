@@ -26,7 +26,7 @@ from portctl.cli import _parse_port_target
 from portctl.display import render_privilege_hint, sanitize_terminal_text
 from portctl.frameworks import detect_framework
 from portctl.killer import is_foreign_owner, kill_process, kill_risk_reasons
-from portctl.scanner import ProcessInfo, bind_label, get_process_info, scan_ports
+from portctl.scanner import ProcessInfo, bind_label, get_process_info, probe_port_in_use, scan_ports
 from portctl.utils import copy_to_clipboard, format_command, format_memory, format_uptime
 
 # ---------------------------------------------------------------------------
@@ -260,6 +260,55 @@ def test_real_sockets_ipv4_ipv6_dual_stack_tcp_only_and_exclude_est_udp() -> Non
                     s.close()
                 except OSError:
                     pass
+
+
+def test_real_probe_port_in_use_listener_free_and_time_wait() -> None:
+    """Verify probe_port_in_use detects active IPv4/IPv6 listeners without TIME_WAIT false positives."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    port = srv.getsockname()[1]
+    try:
+        assert probe_port_in_use(port) is True
+
+        # Create a real TIME_WAIT socket on this port by having the server close first
+        cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            cli.connect(("127.0.0.1", port))
+            acc, _ = srv.accept()
+            srv.close()
+            acc.close()
+        finally:
+            cli.close()
+
+        # On POSIX (SO_REUSEADDR=1), TIME_WAIT must NOT trigger a false positive
+        if sys.platform != "win32":
+            assert probe_port_in_use(port) is False
+    finally:
+        try:
+            srv.close()
+        except OSError:
+            pass
+
+    # Also test IPv6-only loopback listener when IPv6 is available
+    v6: socket.socket | None = None
+    try:
+        v6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        v6.bind(("::1", 0))
+        v6.listen(1)
+        v6_port = v6.getsockname()[1]
+    except OSError:
+        if v6 is not None:
+            v6.close()
+        return
+
+    try:
+        assert probe_port_in_use(v6_port) is True
+    finally:
+        v6.close()
+    assert probe_port_in_use(v6_port) is False
 
 
 def test_real_graceful_kill_of_spawned_child() -> None:

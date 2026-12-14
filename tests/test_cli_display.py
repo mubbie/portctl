@@ -466,3 +466,67 @@ def test_cli_cmd_open_copy_edge_cases() -> None:
 
     with patch("portctl.cli.copy_to_clipboard", return_value=False):
         assert runner.invoke(app, ["copy", "3000"]).exit_code == EXIT_ERROR
+
+
+def test_uninspectable_port_check_range_kill_free_and_cmd(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    incomplete = ScanResult(processes=[], pids_missing=True, sockets_incomplete=True)
+
+    def fake_probe(port: int) -> bool:
+        return port == 8021
+
+    with (
+        patch("portctl.cli.scan_ports", return_value=incomplete),
+        patch("portctl.cli.probe_port_in_use", side_effect=fake_probe),
+    ):
+        # Single-port check on uninspectable in-use port exits 4, never says available
+        monkeypatch.setattr(sys, "argv", ["portctl", "8021"])
+        with pytest.raises(SystemExit) as exc:
+            _cli_entry()
+        assert exc.value.code == EXIT_PERMISSION_DENIED
+        out = capsys.readouterr().out
+        assert "cannot inspect" in out
+        assert "available" not in out
+
+        # Single-port check on genuinely free port still exits 0 and says available
+        monkeypatch.setattr(sys, "argv", ["portctl", "8020"])
+        _cli_entry()
+        assert "Port 8020 is available" in capsys.readouterr().out
+
+        # Range scan flags uninspectable port and exits 4
+        monkeypatch.setattr(sys, "argv", ["portctl", "8020-8022"])
+        with pytest.raises(SystemExit) as range_exc:
+            _cli_entry()
+        assert range_exc.value.code == EXIT_PERMISSION_DENIED
+        range_out = capsys.readouterr().out
+        assert ":8020 free" in range_out
+        assert ":8021 in use by a process portctl cannot inspect" in range_out
+        assert ":8022 free" in range_out
+
+        # kill exits 4 (not 3)
+        res_kill = runner.invoke(app, ["kill", "8021"])
+        assert res_kill.exit_code == EXIT_PERMISSION_DENIED
+        assert "cannot inspect" in res_kill.output
+
+        # cmd exits 4 (not 3)
+        res_cmd = runner.invoke(app, ["cmd", "8021"])
+        assert res_cmd.exit_code == EXIT_PERMISSION_DENIED
+        assert "cannot inspect" in res_cmd.output
+
+        # free exits 4 and MUST NOT run trailing command
+        with patch("portctl.cli.subprocess.run") as mock_run:
+            monkeypatch.setattr(sys, "argv", ["portctl", "free", "8021", "--", "echo", "started"])
+            with pytest.raises(SystemExit) as free_exc:
+                _cli_entry()
+            assert free_exc.value.code == EXIT_PERMISSION_DENIED
+            mock_run.assert_not_called()
+
+        # free --dry-run exits 4 and does not claim it would run the command
+        monkeypatch.setattr(sys, "argv", ["portctl", "free", "8021", "--dry-run", "--", "echo", "started"])
+        with pytest.raises(SystemExit) as dry_exc:
+            _cli_entry()
+        assert dry_exc.value.code == EXIT_PERMISSION_DENIED
+        dry_captured = capsys.readouterr()
+        assert "Would run:" not in dry_captured.out
+        assert "Would skip command" in dry_captured.err

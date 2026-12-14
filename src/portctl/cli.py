@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from enum import Enum
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Optional
@@ -23,7 +24,9 @@ from portctl.display import (
     render_kill_result,
     render_privilege_hint,
     render_table,
+    render_uninspectable_port,
     sanitize_terminal_text,
+    uninspectable_port_reason,
 )
 from portctl.killer import (
     _get_ancestor_pids,
@@ -33,7 +36,14 @@ from portctl.killer import (
     kill_process,
     kill_risk_reasons,
 )
-from portctl.scanner import ProcessInfo, ScanAccessDenied, get_git_branch, get_process_tree, scan_ports
+from portctl.scanner import (
+    ProcessInfo,
+    ScanAccessDenied,
+    get_git_branch,
+    get_process_tree,
+    probe_port_in_use,
+    scan_ports,
+)
 from portctl.utils import copy_to_clipboard, format_command
 
 if TYPE_CHECKING:
@@ -132,10 +142,22 @@ def _parse_port_target(s: str) -> tuple[str, int, int] | None:
     return None
 
 
+_MAX_RANGE_PROBE_PORTS = 4096
+
+
+@dataclass
+class _PortScan:
+    """Mapped port scan output along with scan completeness flags."""
+
+    port_map: dict[int, list[ProcessInfo]]
+    pids_missing: bool = False
+    sockets_incomplete: bool = False
+
+
 def _scan_and_build_map(
     ports: Optional[set[int]] = None,
     port_range: Optional[tuple[int, int]] = None,
-) -> dict[int, list[ProcessInfo]]:
+) -> _PortScan:
     """Scan listening ports once and return a port -> list of ProcessInfo map.
 
     Multiple processes can listen on the same port with different bind addresses.
@@ -155,13 +177,33 @@ def _scan_and_build_map(
     port_map: dict[int, list[ProcessInfo]] = {}
     for p in result.processes:
         port_map.setdefault(p.port, []).append(p)
-    return port_map
+    return _PortScan(
+        port_map=port_map,
+        pids_missing=result.pids_missing,
+        sockets_incomplete=result.sockets_incomplete,
+    )
 
 
-def _render_port_range(port_map: dict[int, list[ProcessInfo]], start: int, end: int) -> None:
+def _is_uninspectable_in_use(scan: _PortScan, port: int) -> bool:
+    """Probe *port* when the scan lacked full visibility to catch invisible listeners."""
+    if not (scan.sockets_incomplete or scan.pids_missing):
+        return False
+    return probe_port_in_use(port)
+
+
+def _render_port_range(
+    port_map: dict[int, list[ProcessInfo]],
+    start: int,
+    end: int,
+    *,
+    uninspectable_ports: Optional[set[int]] = None,
+    unverified_range: bool = False,
+) -> None:
     """Render a port range in batched chunks to stay fast even on large ranges."""
     use_color = stdout_console.color_system is not None and not stdout_console.no_color
     chunk_size = 1000
+    uninspectable_msg = uninspectable_port_reason()
+    elevate_hint = "try running as Administrator" if sys.platform == "win32" else "try sudo"
 
     if not use_color:
         lines: list[str] = []
@@ -174,6 +216,10 @@ def _render_port_range(port_map: dict[int, list[ProcessInfo]], start: int, end: 
                     bind_part = f" ({sanitize_terminal_text(info.bind_address)})" if multi and info.bind_address else ""
                     fw_part = f" [{sanitize_terminal_text(info.framework)}]" if info.framework else ""
                     lines.append(f"  :{port} {proc_label} (PID {info.pid}){bind_part}{fw_part}\n")
+            elif uninspectable_ports and port in uninspectable_ports:
+                lines.append(f"  :{port} {uninspectable_msg}\n")
+            elif unverified_range:
+                lines.append(f"  :{port} unverified ({elevate_hint})\n")
             else:
                 lines.append(f"  :{port} free\n")
             if len(lines) >= chunk_size:
@@ -204,6 +250,20 @@ def _render_port_range(port_map: dict[int, list[ProcessInfo]], start: int, end: 
                 if info.framework:
                     chunk.append(f" [{sanitize_terminal_text(info.framework)}]")
                 lines_in_chunk += 1
+        elif uninspectable_ports and port in uninspectable_ports:
+            if lines_in_chunk:
+                chunk.append("\n")
+            chunk.append("  ")
+            chunk.append(f":{port}", style="red")
+            chunk.append(f" {uninspectable_msg}", style="yellow")
+            lines_in_chunk += 1
+        elif unverified_range:
+            if lines_in_chunk:
+                chunk.append("\n")
+            chunk.append("  ")
+            chunk.append(f":{port}", style="yellow")
+            chunk.append(f" unverified ({elevate_hint})", style="dim")
+            lines_in_chunk += 1
         else:
             if lines_in_chunk:
                 chunk.append("\n")
@@ -231,13 +291,17 @@ def _handle_port_target(target: str) -> None:
 
     with stdout_console.status("Scanning...", spinner="dots"):
         if kind == "single":
-            port_map = _scan_and_build_map(ports={start})
+            scan = _scan_and_build_map(ports={start})
         else:
-            port_map = _scan_and_build_map(port_range=(start, end))
+            scan = _scan_and_build_map(port_range=(start, end))
 
+    port_map = scan.port_map
     if kind == "single":
         infos = port_map.get(start)
         if not infos:
+            if _is_uninspectable_in_use(scan, start):
+                render_uninspectable_port(stdout_console, start)
+                raise typer.Exit(EXIT_PERMISSION_DENIED)
             render_check_result(stdout_console, start, None)
         else:
             git_cache: dict[Optional[str], Optional[str]] = {}
@@ -249,7 +313,30 @@ def _handle_port_target(target: str) -> None:
                     tree_cache[info.pid] = get_process_tree(info.pid)
                 render_inspect(stdout_console, info, git_cache[info.cwd], tree_cache[info.pid])
     else:
-        _render_port_range(port_map, start, end)
+        uninspectable_ports: set[int] = set()
+        unverified_range = False
+        if scan.sockets_incomplete:
+            range_len = end - start + 1
+            if range_len <= _MAX_RANGE_PROBE_PORTS:
+                for port in range(start, end + 1):
+                    if port not in port_map and probe_port_in_use(port):
+                        uninspectable_ports.add(port)
+            else:
+                unverified_range = True
+                elevate = "as Administrator" if sys.platform == "win32" else "with sudo"
+                stderr_console.print(
+                    f"[yellow]Range exceeds {_MAX_RANGE_PROBE_PORTS} ports; "
+                    f"run {elevate} to verify unowned ports.[/]"
+                )
+        _render_port_range(
+            port_map,
+            start,
+            end,
+            uninspectable_ports=uninspectable_ports,
+            unverified_range=unverified_range,
+        )
+        if uninspectable_ports or unverified_range:
+            raise typer.Exit(EXIT_PERMISSION_DENIED)
 
 
 def _version_callback(value: bool) -> None:
@@ -464,13 +551,21 @@ def kill(
     unique_ports = list(dict.fromkeys(ports))
 
     with stdout_console.status("Scanning...", spinner="dots"):
-        port_map = _scan_and_build_map(ports=set(unique_ports))
+        scan = _scan_and_build_map(ports=set(unique_ports))
 
     statuses: list[str] = []
     handled_pids: set[int] = set()
     for port in unique_ports:
-        infos = port_map.get(port)
+        infos = scan.port_map.get(port)
         if not infos:
+            if _is_uninspectable_in_use(scan, port):
+                render_kill_result(
+                    stdout_console,
+                    "permission_denied",
+                    f"Port {port} - {uninspectable_port_reason()}",
+                )
+                statuses.append("permission_denied")
+                continue
             render_kill_result(stdout_console, "not_found", f"Port {port} - no process found")
             statuses.append("not_found")
             continue
@@ -516,13 +611,21 @@ def free(
     unique_ports = list(dict.fromkeys(ports))
 
     with stdout_console.status("Scanning...", spinner="dots"):
-        port_map = _scan_and_build_map(ports=set(unique_ports))
+        scan = _scan_and_build_map(ports=set(unique_ports))
 
     statuses: list[str] = []
     handled_pids: set[int] = set()
     for port in unique_ports:
-        infos = port_map.get(port)
+        infos = scan.port_map.get(port)
         if not infos:
+            if _is_uninspectable_in_use(scan, port):
+                render_kill_result(
+                    stdout_console,
+                    "permission_denied",
+                    f"Port {port} - {uninspectable_port_reason()}",
+                )
+                statuses.append("permission_denied")
+                continue
             stdout_console.print(f"  [dim]Port {port} is already free[/]")
             continue
         statuses.extend(
@@ -542,10 +645,11 @@ def free(
 
     if remaining:
         if dry_run:
+            if free_code != EXIT_OK:
+                stderr_console.print("[yellow]  Not all ports would be freed. Would skip command.[/]")
+                raise typer.Exit(free_code)
             cmd_display = format_command(remaining) or " ".join(remaining)
             stdout_console.print(f"  [cyan]~[/] Would run: {escape(sanitize_terminal_text(cmd_display))}")
-            if free_code != EXIT_OK:
-                raise typer.Exit(free_code)
             return
         if free_code != EXIT_OK:
             stderr_console.print("[yellow]  Not all ports were freed. Skipping command.[/]")
@@ -573,10 +677,13 @@ def cmd(
     _validate_port(port)
 
     with stdout_console.status("Scanning...", spinner="dots"):
-        port_map = _scan_and_build_map(ports={port})
-        infos = port_map.get(port)
+        scan = _scan_and_build_map(ports={port})
+        infos = scan.port_map.get(port)
 
     if not infos:
+        if _is_uninspectable_in_use(scan, port):
+            stderr_console.print(f"[red]Port {port} is {uninspectable_port_reason()}.[/]")
+            raise typer.Exit(EXIT_PERMISSION_DENIED)
         stderr_console.print(f"[dim]No process found on port {port}.[/]")
         raise typer.Exit(EXIT_NOT_FOUND)
 
@@ -591,7 +698,7 @@ def cmd(
         command = format_command(info.cmdline)
         if command:
             commands.append(command)
-        elif info.pid == 0 or info.process_name == "[access denied]":
+        elif info.pid == 0 or info.process_name == "[access denied]" or info.access_denied:
             saw_inaccessible = True
 
     if not commands:
@@ -806,7 +913,10 @@ def _cli_entry() -> None:
         if first not in _SUBCOMMANDS and _PORT_LIKE_RE.match(first):
             parsed = _parse_port_target(first)
             if parsed is not None:
-                _handle_port_target(first)
+                try:
+                    _handle_port_target(first)
+                except typer.Exit as exc:
+                    raise SystemExit(exc.exit_code) from None
                 return
             stderr_console.print(f"[red]Invalid port or range: {escape(sanitize_terminal_text(first))}[/]")
             raise SystemExit(EXIT_ERROR)

@@ -269,6 +269,17 @@ def render_inspect(
     )
 
 
+def uninspectable_port_reason() -> str:
+    """Platform-appropriate description for a port held by an uninspectable process."""
+    if sys.platform == "win32":
+        return "in use by a process portctl cannot inspect (try running as Administrator)"
+    return "in use by a process portctl cannot inspect (try sudo)"
+
+
+def render_uninspectable_port(console: Console, port: int) -> None:
+    console.print(f"  [red]{_CROSS}[/] Port {port} is {uninspectable_port_reason()}")
+
+
 def render_check_result(console: Console, port: int, info: ProcessInfo | None) -> None:
     if info is None:
         console.print(f"  [green]{_CHECK}[/] Port {port} is available")

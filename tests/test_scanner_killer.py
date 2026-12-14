@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import socket
@@ -16,9 +17,11 @@ from portctl.killer import kill_process, kill_risk_reasons
 from portctl.scanner import (
     ProcessInfo,
     ScanAccessDenied,
+    _parse_macos_netstat_output,
     bind_label,
     get_process_info,
     get_process_tree,
+    probe_port_in_use,
     scan_ports,
 )
 
@@ -135,10 +138,12 @@ def test_scan_ports_mocked() -> None:
     with (
         patch("portctl.scanner.psutil.net_connections", side_effect=psutil.AccessDenied()),
         patch("portctl.scanner.psutil.process_iter", return_value=[denied_proc, ok_proc]),
+        patch("portctl.scanner._collect_macos_netstat_sockets", return_value=([], False, False)),
         patch("portctl.scanner.get_process_info", side_effect=fake_get_info),
     ):
         res_fallback = scan_ports(show_all=False)
         assert res_fallback.pids_missing is True
+        assert res_fallback.sockets_incomplete is True
         assert [p.port for p in res_fallback.processes] == [3000]
 
     # Total access denial raises ScanAccessDenied
@@ -253,6 +258,121 @@ def test_psutil_59_connections_fallback() -> None:
         res = scan_ports(show_all=True)
         assert [p.port for p in res.processes] == [8080]
         legacy_proc.connections.assert_called_once_with(kind="tcp")
+
+
+def test_macos_netstat_parser_modern_and_legacy() -> None:
+    modern = "\n".join([
+        "Active Internet connections (including servers)",
+        (
+            "Proto Recv-Q Send-Q Local Address Foreign Address (state) "
+            "rxbytes txbytes rhiwat shiwat process:pid state options gencnt flags flags1 usecnt rtncnt fltrs"
+        ),
+        (
+            "tcp4 0 0 127.0.0.1.8021 *.* LISTEN 0 0 131072 131072 "
+            "launchd:1 00180 00000006 0000000000001766 00000000 00000800 1 0 000000"
+        ),
+        (
+            "tcp6 0 0 ::1.8021 *.* LISTEN 0 0 131072 131072 "
+            "launchd:1 00180 00000006 0000000000001765 00000000 00000800 1 0 000000"
+        ),
+        (
+            "tcp4 0 0 *.5000 *.* LISTEN 0 0 131072 131072 "
+            "T3 Code (Beta):29209 00100 00000106 0000000000380d44 00000001 00000800 1 0 000000"
+        ),
+        (
+            "tcp46 0 0 *.63439 *.* LISTEN 0 0 131072 131072 "
+            "Python:58325 00000 00000002 0000000000591cd8 00000000 00000800 1 0 000000"
+        ),
+        (
+            "tcp4 0 0 127.0.0.1.51234 127.0.0.1.8021 ESTABLISHED 0 0 131072 131072 "
+            "curl:42 00102 00000008 0000000000001767 00000000 00000800 1 0 000000"
+        ),
+    ])
+    entries, parsed_table, saw_unknown = _parse_macos_netstat_output(modern)
+    assert parsed_table is True
+    assert saw_unknown is False
+    assert [(p, pid, ip) for p, pid, ip, _ in entries] == [
+        (8021, 1, "127.0.0.1"),
+        (8021, 1, "::1"),
+        (5000, 29209, "0.0.0.0"),
+        (63439, 58325, "::"),
+    ]
+
+    filtered, _, _ = _parse_macos_netstat_output(modern, ports={8021})
+    assert [(p, pid, ip) for p, pid, ip, _ in filtered] == [
+        (8021, 1, "127.0.0.1"),
+        (8021, 1, "::1"),
+    ]
+
+    legacy = "\n".join([
+        "Active Internet connections (including servers)",
+        "Proto Recv-Q Send-Q Local Address Foreign Address (state) rhiwat shiwat pid epid state options",
+        "tcp4 0 0 127.0.0.1.8021 *.* LISTEN 131072 131072 1 0 0x0180 0x0006",
+        "tcp6 0 0 *.7000 *.* LISTEN 131072 131072 766 0 0x0100 0x0006",
+    ])
+    legacy_entries, legacy_parsed, _ = _parse_macos_netstat_output(legacy)
+    assert legacy_parsed is True
+    assert [(p, pid, ip) for p, pid, ip, _ in legacy_entries] == [
+        (8021, 1, "127.0.0.1"),
+        (7000, 766, "::"),
+    ]
+
+
+def test_macos_partial_scan_supplements_with_netstat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("portctl.scanner.sys.platform", "darwin")
+    ok_proc = MagicMock()
+    ok_proc.pid = 101
+    ok_proc.net_connections.return_value = []
+    denied_proc = MagicMock()
+    denied_proc.pid = 1
+    denied_proc.net_connections.side_effect = psutil.AccessDenied(1)
+
+    launchd_info = ProcessInfo(
+        port=8021, pid=1, process_name="launchd", normalized_name="launchd",
+        bind_address="127.0.0.1", bind_scope="local", access_denied=True,
+    )
+    with (
+        patch("portctl.scanner.psutil.net_connections", side_effect=psutil.AccessDenied()),
+        patch("portctl.scanner.psutil.process_iter", return_value=[denied_proc, ok_proc]),
+        patch(
+            "portctl.scanner._collect_macos_netstat_sockets",
+            return_value=([(8021, 1, "127.0.0.1", None)], True, False),
+        ),
+        patch("portctl.scanner.get_process_info", return_value=launchd_info),
+    ):
+        res = scan_ports(show_all=True, ports={8021})
+        assert res.sockets_incomplete is False
+        assert res.pids_missing is True
+        assert [(p.port, p.pid) for p in res.processes] == [(8021, 1)]
+
+
+def test_probe_port_in_use_posix_and_windows_semantics(monkeypatch: pytest.MonkeyPatch) -> None:
+    # POSIX: sets SO_REUSEADDR, returns True on EADDRINUSE
+    monkeypatch.setattr("portctl.scanner.sys.platform", "darwin")
+    fake_sock = MagicMock()
+    fake_sock.bind.side_effect = OSError(errno.EADDRINUSE, "Address already in use")
+    with patch("portctl.scanner.socket.socket", return_value=fake_sock):
+        assert probe_port_in_use(8021) is True
+        fake_sock.setsockopt.assert_any_call(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+    # POSIX: EACCES on privileged port falls back to loopback connect()
+    eacces_sock = MagicMock()
+    eacces_sock.bind.side_effect = OSError(errno.EACCES, "Permission denied")
+    with (
+        patch("portctl.scanner.socket.socket", return_value=eacces_sock),
+        patch("portctl.scanner._probe_connect_loopback", return_value=True) as mock_connect,
+    ):
+        assert probe_port_in_use(80) is True
+        mock_connect.assert_called_once_with(80)
+
+    # Windows: must NOT set SO_REUSEADDR, returns True on WSAEACCES (10013)
+    monkeypatch.setattr("portctl.scanner.sys.platform", "win32")
+    win_sock = MagicMock()
+    win_sock.bind.side_effect = OSError(10013, "WSAEACCES")
+    with patch("portctl.scanner.socket.socket", return_value=win_sock):
+        assert probe_port_in_use(8080) is True
+        for call in win_sock.setsockopt.call_args_list:
+            assert call.args[:2] != (socket.SOL_SOCKET, socket.SO_REUSEADDR)
 
 
 def test_get_process_tree_guards() -> None:
