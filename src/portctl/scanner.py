@@ -730,16 +730,23 @@ def get_process_tree(pid: int, max_depth: int = 8) -> list[tuple[int, str]]:
     tree: list[tuple[int, str]] = []
     seen: set[int] = set()
     current_pid = pid
+    prev_ctime: Optional[float] = None
     for _ in range(max_depth):
         if current_pid in seen:
             break
         seen.add(current_pid)
         try:
             proc = psutil.Process(current_pid)
+            raw_ctime = proc.create_time()
+            cur_ctime = float(raw_ctime) if isinstance(raw_ctime, (int, float)) else None
+            if prev_ctime is not None and cur_ctime is not None and cur_ctime > prev_ctime:
+                # Stale ppid was recycled after child started (Windows)
+                break
             tree.append((current_pid, proc.name()))
             parent_pid = proc.ppid()
             if not isinstance(parent_pid, int) or parent_pid <= 0 or parent_pid == current_pid:
                 break
+            prev_ctime = cur_ctime
             current_pid = parent_pid
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
             break

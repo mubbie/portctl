@@ -342,6 +342,63 @@ def test_real_graceful_kill_of_spawned_child() -> None:
             child.wait(timeout=3)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork shared-socket parent/child semantics")
+def test_real_shared_socket_parent_and_child_kill_exits_0() -> None:
+    """Spawn a parent and forked worker sharing a listening socket; killing port exits 0, not 3."""
+    from typer.testing import CliRunner
+
+    from portctl.cli import EXIT_OK, app
+
+    code = (
+        "import os, signal, socket, sys, time\n"
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "s.bind(('127.0.0.1', 0))\n"
+        "s.listen(5)\n"
+        "port = s.getsockname()[1]\n"
+        "child_pid = os.fork()\n"
+        "if child_pid == 0:\n"
+        "    time.sleep(30)\n"
+        "    os._exit(0)\n"
+        "def _on_term(_signum, _frame):\n"
+        "    try:\n"
+        "        os.kill(child_pid, signal.SIGKILL)\n"
+        "        os.waitpid(child_pid, 0)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    os._exit(0)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "print(f'{port} {os.getpid()} {child_pid}', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    parent = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    child_pid: int | None = None
+    try:
+        assert parent.stdout is not None
+        line = parent.stdout.readline().strip()
+        port_str, _parent_pid_str, child_pid_str = line.split()
+        port = int(port_str)
+        child_pid = int(child_pid_str)
+
+        res = CliRunner().invoke(app, ["kill", str(port)])
+        assert res.exit_code == EXIT_OK, res.output
+        assert parent.wait(timeout=3) is not None
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=3)
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, 9)
+            except OSError:
+                pass
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM handling and escalation")
 def test_real_sigterm_ignore_timeout_and_sigkill_escalation() -> None:
     """Spawn our own child ignoring SIGTERM; verify timeout then --escalate SIGKILL."""

@@ -297,6 +297,7 @@ def render_check_result(console: Console, port: int, info: ProcessInfo | None) -
 def render_kill_result(console: Console, status: str, message: str) -> None:
     icons = {
         "killed": f"[green]{_CHECK}[/]",
+        "already_gone": f"[green]{_CHECK}[/]",
         "dry_run": "[cyan]~[/]",
         "skipped": f"[yellow]{_WARN}[/]",
         "not_found": f"[red]{_CROSS}[/]",

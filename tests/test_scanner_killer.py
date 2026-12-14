@@ -13,7 +13,13 @@ from unittest.mock import MagicMock, patch
 import psutil
 import pytest
 
-from portctl.killer import kill_process, kill_risk_reasons
+from portctl.killer import (
+    _is_protected,
+    _walk_ancestor_pids,
+    is_foreign_owner,
+    kill_process,
+    kill_risk_reasons,
+)
 from portctl.scanner import (
     ProcessInfo,
     ScanAccessDenied,
@@ -383,18 +389,43 @@ def test_get_process_tree_guards() -> None:
     p1 = MagicMock()
     p1.name.return_value = "a"
     p1.ppid.return_value = 2
+    p1.create_time.return_value = 200.0
     p2 = MagicMock()
     p2.name.return_value = "b"
     p2.ppid.return_value = 1
+    p2.create_time.return_value = 100.0
 
     with patch("portctl.scanner.psutil.Process", side_effect=lambda pid: p1 if pid == 1 else p2):
         assert get_process_tree(1, max_depth=10) == [(1, "a"), (2, "b")]
 
+    # Reused parent PID with newer create_time stops walk (Windows stale ppid protection)
+    child = MagicMock()
+    child.name.return_value = "python"
+    child.ppid.return_value = 500
+    child.create_time.return_value = 1000.0
+    reused = MagicMock()
+    reused.name.return_value = "node"
+    reused.ppid.return_value = 1
+    reused.create_time.return_value = 2000.0
+    with patch("portctl.scanner.psutil.Process", side_effect=lambda pid: child if pid == 400 else reused):
+        assert get_process_tree(400) == [(400, "python")]
 
-def test_kill_process_safety_and_mocked_signals() -> None:
-    # PID 0 / negative
-    status, _ = kill_process(ProcessInfo(port=3000, pid=0, process_name="[unknown]"))
-    assert status == "not_found"
+
+def test_kill_process_unknown_access_denied_and_basic_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Negative PID -> not_found; PID 0 unknown owner -> permission_denied (Linux /proc/net/tcp)
+    assert kill_process(ProcessInfo(port=3000, pid=-1, process_name="node"))[0] == "not_found"
+
+    monkeypatch.setattr("portctl.killer.sys.platform", "linux")
+    status_p0, msg_p0 = kill_process(ProcessInfo(port=80, pid=0, process_name="[unknown]"))
+    assert status_p0 == "permission_denied"
+    assert "cannot inspect" in msg_p0
+
+    # [access denied] with missing create_time returns permission_denied (not failed)
+    status_ad, msg_ad = kill_process(
+        ProcessInfo(port=80, pid=42, process_name="[access denied]", create_time=None, access_denied=True)
+    )
+    assert status_ad == "permission_denied"
+    assert "permission denied" in msg_ad
 
     # Self PID guard
     status, msg = kill_process(ProcessInfo(port=3000, pid=os.getpid(), process_name="python"))
@@ -414,12 +445,16 @@ def test_kill_process_safety_and_mocked_signals() -> None:
         assert "Would kill" in msg
         mock_proc_cls.assert_not_called()
 
-    # Recycled PID guard
+
+def test_kill_process_signals_races_and_already_gone() -> None:
+    info = ProcessInfo(port=3000, pid=999999, process_name="node", create_time=1000.0)
+
+    # Recycled PID guard returns already_gone (never signals recycled PID)
     recycled = MagicMock()
     recycled.create_time.return_value = 1000.1
     with patch("portctl.killer.psutil.Process", return_value=recycled):
         status, msg = kill_process(info)
-        assert status == "not_found"
+        assert status == "already_gone"
         assert "recycled" in msg
         recycled.terminate.assert_not_called()
 
@@ -442,13 +477,34 @@ def test_kill_process_safety_and_mocked_signals() -> None:
         forced.kill.assert_called_once()
         forced.terminate.assert_not_called()
 
-    # Race condition: process already exited before terminate()
-    raced = MagicMock()
-    raced.create_time.return_value = 1000.0
-    raced.terminate.side_effect = psutil.NoSuchProcess(999999)
-    with patch("portctl.killer.psutil.Process", return_value=raced):
-        status, _ = kill_process(info, force=False)
-        assert status == "not_found"
+    # Process disappearing after scan at every NoSuchProcess point returns already_gone (not not_found)
+    with patch("portctl.killer.psutil.Process", side_effect=psutil.NoSuchProcess(999999)):
+        assert kill_process(info)[0] == "already_gone"
+
+    gone_ctime = MagicMock()
+    gone_ctime.create_time.side_effect = psutil.NoSuchProcess(999999)
+    with patch("portctl.killer.psutil.Process", return_value=gone_ctime):
+        assert kill_process(info)[0] == "already_gone"
+
+    gone_name = MagicMock()
+    gone_name.create_time.return_value = 1000.0
+    gone_name.name.side_effect = psutil.NoSuchProcess(999999)
+    with patch("portctl.killer.psutil.Process", return_value=gone_name):
+        assert kill_process(info)[0] == "already_gone"
+
+    gone_term = MagicMock()
+    gone_term.create_time.return_value = 1000.0
+    gone_term.name.return_value = "node"
+    gone_term.terminate.side_effect = psutil.NoSuchProcess(999999)
+    with patch("portctl.killer.psutil.Process", return_value=gone_term):
+        assert kill_process(info, force=False)[0] == "already_gone"
+
+    gone_kill = MagicMock()
+    gone_kill.create_time.return_value = 1000.0
+    gone_kill.name.return_value = "node"
+    gone_kill.kill.side_effect = psutil.NoSuchProcess(999999)
+    with patch("portctl.killer.psutil.Process", return_value=gone_kill):
+        assert kill_process(info, force=True)[0] == "already_gone"
 
     # AccessDenied returns permission_denied
     denied = MagicMock()
@@ -477,7 +533,30 @@ def test_unverifiable_process_is_never_signalled() -> None:
         process.return_value.terminate.assert_not_called()
 
 
-def test_killer_ancestors_protected_zombies_and_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_protected_process_lists_are_per_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    # macOS: Windows-only names like registry/services/system/explorer/svchost must NOT block kills
+    monkeypatch.setattr("portctl.killer.sys.platform", "darwin")
+    for name in ("registry", "services", "system", "explorer", "svchost", "systemd"):
+        assert _is_protected(name) is False
+    for name in ("launchd", "WindowServer", "mDNSResponder", "sshd"):
+        assert _is_protected(name) is True
+
+    # Linux: Windows and macOS names must NOT block kills
+    monkeypatch.setattr("portctl.killer.sys.platform", "linux")
+    for name in ("registry", "services", "system", "explorer", "svchost", "launchd", "windowserver"):
+        assert _is_protected(name) is False
+    for name in ("systemd", "init", "sshd", "dbus-daemon"):
+        assert _is_protected(name) is True
+
+    # Windows: Windows OS names ARE protected; macOS/Linux names are not
+    monkeypatch.setattr("portctl.killer.sys.platform", "win32")
+    for name in ("registry", "services.exe", "System", "explorer.exe", "svchost.exe", "LSASS.EXE"):
+        assert _is_protected(name) is True
+    for name in ("launchd", "systemd"):
+        assert _is_protected(name) is False
+
+
+def test_ancestor_protection_and_windows_reused_ppid_safety(monkeypatch: pytest.MonkeyPatch) -> None:
     # Parent shell and deeper ancestor processes are refused even with force=True or dry_run=True
     parent_info = ProcessInfo(port=3000, pid=os.getppid(), process_name="zsh", create_time=1000.0)
     status, msg = kill_process(parent_info, force=True)
@@ -494,8 +573,36 @@ def test_killer_ancestors_protected_zombies_and_escalation(monkeypatch: pytest.M
     p1 = ProcessInfo(port=8021, pid=1, process_name="unknown", create_time=1.0)
     assert kill_process(p1, force=True)[0] == "skipped"
 
-    # Stale scan name caught by live proc.name() protected check
+    # Windows: _walk_ancestor_pids rejects a reused PID whose create_time is newer than child's
+    monkeypatch.setattr("portctl.killer.sys.platform", "win32")
+    reused_dev = MagicMock()
+    reused_dev.pid = 5000
+    reused_dev.create_time.return_value = 2000.0
+    self_proc = MagicMock()
+    self_proc.pid = 6000
+    self_proc.create_time.return_value = 1000.0
+    self_proc.parent.return_value = reused_dev
+    assert _walk_ancestor_pids(self_proc) == set()
+
+    # Valid older Windows parent IS included
+    real_parent = MagicMock()
+    real_parent.pid = 5000
+    real_parent.create_time.return_value = 500.0
+    real_parent.parent.return_value = None
+    self_proc.parent.return_value = real_parent
+    assert _walk_ancestor_pids(self_proc) == {5000}
+
+    # On Windows, a target sharing os.getppid() is NOT falsely refused when _get_ancestor_pids() excludes it
+    reused_target = ProcessInfo(port=3000, pid=os.getppid(), process_name="node.exe", create_time=2000.0)
+    with patch("portctl.killer._get_ancestor_pids", return_value=set()):
+        assert kill_process(reused_target, dry_run=True)[0] == "dry_run"
+
+
+def test_live_protected_check_zombies_and_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("portctl.killer.sys.platform", "darwin")
     stale = ProcessInfo(port=22, pid=88888, process_name="node", create_time=1000.0)
+
+    # Stale scan name caught by live proc.name() protected check
     live_sshd = MagicMock()
     live_sshd.create_time.return_value = 1000.0
     live_sshd.name.return_value = "sshd"
@@ -532,7 +639,7 @@ def test_killer_ancestors_protected_zombies_and_escalation(monkeypatch: pytest.M
         stubborn.terminate.assert_called_once()
         stubborn.kill.assert_called_once()
 
-    # Escalation with PID reuse during SIGTERM wait MUST NOT send SIGKILL
+    # Escalation with PID reuse during SIGTERM wait MUST NOT send SIGKILL; returns already_gone
     recycled_mid_wait = MagicMock()
     recycled_mid_wait.create_time.side_effect = [1000.0, 2000.0]
     recycled_mid_wait.name.return_value = "node"
@@ -540,10 +647,21 @@ def test_killer_ancestors_protected_zombies_and_escalation(monkeypatch: pytest.M
     recycled_mid_wait.wait.side_effect = psutil.TimeoutExpired(1.0)
     with patch("portctl.killer.psutil.Process", return_value=recycled_mid_wait):
         status, msg = kill_process(stale, timeout=1.0, escalate=True)
-        assert status == "not_found"
+        assert status == "already_gone"
         assert "recycled" in msg
         recycled_mid_wait.terminate.assert_called_once()
         recycled_mid_wait.kill.assert_not_called()
+
+    # Escalation where target exits just before SIGKILL re-check returns already_gone
+    exited_mid_wait = MagicMock()
+    exited_mid_wait.create_time.side_effect = [1000.0, psutil.NoSuchProcess(88888)]
+    exited_mid_wait.name.return_value = "node"
+    exited_mid_wait.status.return_value = psutil.STATUS_RUNNING
+    exited_mid_wait.wait.side_effect = psutil.TimeoutExpired(1.0)
+    with patch("portctl.killer.psutil.Process", return_value=exited_mid_wait):
+        status, _ = kill_process(stale, timeout=1.0, escalate=True)
+        assert status == "already_gone"
+        exited_mid_wait.kill.assert_not_called()
 
     # Process turning zombie after SIGTERM returns killed without futile SIGKILL
     turned_zombie = MagicMock()
@@ -557,6 +675,30 @@ def test_killer_ancestors_protected_zombies_and_escalation(monkeypatch: pytest.M
         assert "zombie" in msg
         turned_zombie.kill.assert_not_called()
 
+    # Invalid timeout rejected
+    for bad_timeout in (0, -2.0, float("nan")):
+        with pytest.raises(ValueError):
+            kill_process(stale, timeout=bad_timeout)
+
+
+def test_foreign_owner_uses_numeric_uids_and_ignores_spoofed_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("portctl.killer.sys.platform", "linux")
+    monkeypatch.setenv("LOGNAME", "root")
+    monkeypatch.setenv("USER", "root")
+
+    # Non-root UID 501 targeting UID 0 is foreign even when LOGNAME/USER are spoofed to root
+    with patch("portctl.killer.os.geteuid", return_value=501, create=True):
+        assert is_foreign_owner("root", uid=0) is True
+        assert is_foreign_owner("root") is True
+        assert is_foreign_owner(None, uid=501) is False
+
+    # Under sudo (euid=0, SUDO_UID=501), UID 0 is foreign and UID 501 is own process despite USER=root
+    monkeypatch.setenv("SUDO_UID", "501")
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    with patch("portctl.killer.os.geteuid", return_value=0, create=True):
+        assert is_foreign_owner("root", uid=0) is True
+        assert is_foreign_owner(None, uid=501) is False
+
     # Non-root POSIX fails fast on foreign UID without signalling
     foreign = MagicMock()
     foreign.create_time.return_value = 1000.0
@@ -564,7 +706,7 @@ def test_killer_ancestors_protected_zombies_and_escalation(monkeypatch: pytest.M
     foreign.status.return_value = psutil.STATUS_RUNNING
     foreign.uids.return_value = SimpleNamespace(real=0, effective=0, saved=0)
     foreign.username.return_value = "root"
-    foreign_info = ProcessInfo(port=80, pid=88889, process_name="nginx", create_time=1000.0, user="root")
+    foreign_info = ProcessInfo(port=80, pid=88889, process_name="nginx", create_time=1000.0, user="root", uid=0)
     with (
         patch("portctl.killer.psutil.Process", return_value=foreign),
         patch("portctl.killer.os.geteuid", return_value=501, create=True),
@@ -574,22 +716,22 @@ def test_killer_ancestors_protected_zombies_and_escalation(monkeypatch: pytest.M
         assert "owned by root" in msg
         foreign.terminate.assert_not_called()
 
-    # Invalid timeout rejected
-    with pytest.raises(ValueError):
-        kill_process(stale, timeout=0)
-    with pytest.raises(ValueError):
-        kill_process(stale, timeout=-2.0)
-    with pytest.raises(ValueError):
-        kill_process(stale, timeout=float("nan"))
-
     # Risk assessment flags container proxies and foreign owners
-    docker_info = ProcessInfo(port=5432, pid=700, process_name="com.docker.backend", user="alice")
-    with patch("portctl.killer._get_invoking_user", return_value="alice"):
+    docker_info = ProcessInfo(port=5432, pid=700, process_name="com.docker.backend", user="alice", uid=501)
+    with patch("portctl.killer.os.geteuid", return_value=501, create=True):
         reasons = kill_risk_reasons(docker_info)
         assert any("container proxy" in r for r in reasons)
         assert not any("owned by" in r for r in reasons)
 
-    root_info = ProcessInfo(port=80, pid=701, process_name="nginx", user="root")
-    with patch("portctl.killer._get_invoking_user", return_value="alice"):
+    root_info = ProcessInfo(port=80, pid=701, process_name="nginx", user="root", uid=0)
+    with patch("portctl.killer.os.geteuid", return_value=501, create=True):
         reasons = kill_risk_reasons(root_info)
         assert any("owned by root" in r for r in reasons)
+
+    # Windows: uses psutil current-process username (never USERNAME env) and compares domains
+    monkeypatch.setattr("portctl.killer.sys.platform", "win32")
+    monkeypatch.setenv("USERNAME", "SYSTEM")
+    with patch("portctl.killer._get_current_process_username", return_value="DESKTOP-PC\\mubbie"):
+        assert is_foreign_owner("NT AUTHORITY\\SYSTEM") is True
+        assert is_foreign_owner("CORP\\mubbie") is True
+        assert is_foreign_owner("DESKTOP-PC\\Mubbie") is False

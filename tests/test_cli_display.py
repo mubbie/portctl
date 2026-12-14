@@ -530,3 +530,38 @@ def test_uninspectable_port_check_range_kill_free_and_cmd(
         dry_captured = capsys.readouterr()
         assert "Would run:" not in dry_captured.out
         assert "Would skip command" in dry_captured.err
+
+
+def test_linux_pid0_unknown_owner_exits_4_and_stops_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("portctl.killer.sys.platform", "linux")
+    unknown = ProcessInfo(port=80, pid=0, process_name="[unknown]", bind_address="0.0.0.0", bind_scope="public")
+    with patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[unknown], pids_missing=True)):
+        res_kill = runner.invoke(app, ["kill", "80"])
+        assert res_kill.exit_code == EXIT_PERMISSION_DENIED
+        assert "cannot inspect" in res_kill.output
+
+        with patch("portctl.cli.subprocess.run") as mock_run:
+            monkeypatch.setattr(sys, "argv", ["portctl", "free", "80", "--", "echo", "started"])
+            with pytest.raises(SystemExit) as exc:
+                _cli_entry()
+            assert exc.value.code == EXIT_PERMISSION_DENIED
+            mock_run.assert_not_called()
+
+
+def test_shared_socket_parent_child_kill_exits_0_when_child_already_gone() -> None:
+    parent = ProcessInfo(port=8000, pid=71406, process_name="python", create_time=1000.0)
+    child = ProcessInfo(port=8000, pid=71416, process_name="python", create_time=1000.1)
+    with (
+        patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[parent, child])),
+        patch(
+            "portctl.cli.kill_process",
+            side_effect=[
+                ("killed", "Killed python (PID 71406) on port 8000"),
+                ("already_gone", "python (PID 71416) on port 8000 - already exited"),
+            ],
+        ),
+    ):
+        res = runner.invoke(app, ["kill", "8000"])
+        assert res.exit_code == EXIT_OK
+        assert "Killed python (PID 71406)" in res.output
+        assert "already exited" in res.output

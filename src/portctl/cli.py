@@ -418,7 +418,7 @@ def _is_unconditionally_refused(info: ProcessInfo) -> bool:
         return True
     if _is_protected(info.process_name):
         return True
-    if info.pid == os.getppid() or info.pid in _get_ancestor_pids():
+    if info.pid in _get_ancestor_pids():
         return True
     if info.status_label == "zombie":
         return True
@@ -430,9 +430,14 @@ def _will_fail_posix_permission(info: ProcessInfo) -> bool:
     if sys.platform == "win32":
         return False
     geteuid = getattr(os, "geteuid", None)
-    if geteuid is None or geteuid() == 0:
+    if geteuid is None:
         return False
-    return is_foreign_owner(info.user)
+    euid = geteuid()
+    if euid == 0:
+        return False
+    if info.uid is not None:
+        return bool(info.uid != euid)
+    return is_foreign_owner(info.user, uid=info.uid)
 
 
 def _confirm_kill_target(
@@ -524,7 +529,7 @@ def _kill_all_on_port(
                 info, force=force, dry_run=dry_run, timeout=timeout, escalate=escalate,
             )
         render_kill_result(stdout_console, status, message)
-        if treat_recycled_as_failed and status == "not_found" and "recycled" in message.lower():
+        if treat_recycled_as_failed and status in ("already_gone", "not_found") and "recycled" in message.lower():
             statuses.append("failed")
         else:
             statuses.append(status)
