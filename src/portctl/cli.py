@@ -412,6 +412,10 @@ def _is_interactive_stdin() -> bool:
     return sys.stdin is not None and bool(getattr(sys.stdin, "isatty", lambda: False)())
 
 
+def _is_interactive_stdout() -> bool:
+    return sys.stdout is not None and bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+
 def _is_unconditionally_refused(info: ProcessInfo) -> bool:
     """Return True when kill_process will immediately refuse without signalling."""
     if info.pid <= 0 or info.pid == os.getpid() or _is_protected_pid(info.pid):
@@ -513,21 +517,41 @@ def _kill_all_on_port(
                 continue
             seen_pids.add(info.pid)
 
-        if not dry_run and not _is_unconditionally_refused(info) and not _will_fail_posix_permission(info):
+        if not _is_unconditionally_refused(info) and not _will_fail_posix_permission(info):
             risks = kill_risk_reasons(info)
             if confirm or risks:
-                approved, cancel_msg = _confirm_kill_target(info, risks, yes=yes)
-                if not approved:
-                    render_kill_result(stdout_console, "skipped", cancel_msg or "Skipped")
-                    statuses.append("skipped")
-                    continue
+                if dry_run:
+                    if not yes:
+                        proc_name = sanitize_terminal_text(info.process_name or "[unknown]")
+                        for reason in risks:
+                            stderr_console.print(
+                                f"  [yellow]Warning ({proc_name}, PID {info.pid}): {escape(reason)}[/]"
+                            )
+                        if not _is_interactive_stdin():
+                            msg = (
+                                f"Port {info.port} - would require confirmation to kill {info.process_name} "
+                                f"(PID {info.pid}) in non-interactive mode (pass --yes to confirm)"
+                            )
+                            render_kill_result(stdout_console, "skipped", msg)
+                            statuses.append("skipped")
+                            continue
+                        msg = (
+                            f"Would prompt to confirm killing {info.process_name} "
+                            f"(PID {info.pid}) on port {info.port} (pass --yes to skip prompt)"
+                        )
+                        render_kill_result(stdout_console, "dry_run", msg)
+                        statuses.append("dry_run")
+                        continue
+                else:
+                    approved, cancel_msg = _confirm_kill_target(info, risks, yes=yes)
+                    if not approved:
+                        render_kill_result(stdout_console, "skipped", cancel_msg or "Skipped")
+                        statuses.append("skipped")
+                        continue
 
-        if timeout == 3.0 and not escalate:
-            status, message = kill_process(info, force=force, dry_run=dry_run)
-        else:
-            status, message = kill_process(
-                info, force=force, dry_run=dry_run, timeout=timeout, escalate=escalate,
-            )
+        status, message = kill_process(
+            info, force=force, dry_run=dry_run, timeout=timeout, escalate=escalate,
+        )
         render_kill_result(stdout_console, status, message)
         if treat_recycled_as_failed and status in ("already_gone", "not_found") and "recycled" in message.lower():
             statuses.append("failed")
@@ -713,11 +737,15 @@ def cmd(
         stderr_console.print(f"[dim]Could not read command for PID {infos[0].pid}.[/]")
         raise typer.Exit(EXIT_ERROR)
 
-    output = "\n".join(commands)
-    print(output)
+    raw_output = "\n".join(commands)
+    if _is_interactive_stdout():
+        display_output = "\n".join(sanitize_terminal_text(c) for c in commands)
+    else:
+        display_output = raw_output
+    print(display_output)
 
     if copy:
-        if copy_to_clipboard(output):
+        if copy_to_clipboard(raw_output):
             stderr_console.print("[dim]Copied to clipboard.[/]")
         else:
             stderr_console.print("[yellow]Clipboard not available.[/]")
@@ -824,14 +852,23 @@ def clean(
 
     statuses: list[str] = []
     for info in targets:
-        if timeout == 3.0 and not escalate:
-            status, message = kill_process(info, force=force, dry_run=dry_run)
-        else:
-            status, message = kill_process(
-                info, force=force, dry_run=dry_run, timeout=timeout, escalate=escalate,
-            )
+        status, message = kill_process(
+            info, force=force, dry_run=dry_run, timeout=timeout, escalate=escalate,
+        )
         render_kill_result(stdout_console, status, message)
         statuses.append(status)
+
+    if dry_run and not yes:
+        if not _is_interactive_stdin():
+            stderr_console.print(
+                "[yellow]Would require confirmation in non-interactive mode. "
+                "Pass --yes to proceed.[/]"
+            )
+            statuses.append("skipped")
+        else:
+            stderr_console.print(
+                "[dim]Would prompt for confirmation before killing (pass --yes to skip prompt).[/]"
+            )
 
     code = _status_exit_code(statuses, not_found_is_error=False)
     if code != EXIT_OK:

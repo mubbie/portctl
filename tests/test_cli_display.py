@@ -283,19 +283,74 @@ def test_display_sanitizes_ansi_osc_and_control_chars_and_disambiguates_dual_sta
     assert "alice" in buf_i.getvalue()
 
 
-def test_cli_exit_codes_confirmation_and_deduplication(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 1. kill on free port -> EXIT_NOT_FOUND (3)
-    with patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[])):
-        res = runner.invoke(app, ["kill", "9999"])
-        assert res.exit_code == EXIT_NOT_FOUND
+def test_piped_table_never_truncates_values() -> None:
+    buf = StringIO()
+    c = Console(file=buf, force_terminal=False)
+    procs = [
+        ProcessInfo(
+            port=54321,
+            pid=987654,
+            process_name="T3 Code (Beta)",
+            project_name="very-long-workspace-project",
+            framework="Docker (PostgreSQL)",
+            uptime_seconds=90000,
+            memory_bytes=524 * 1024 * 1024,
+            bind_address="127.0.0.1",
+            bind_scope="local",
+            status_label="healthy",
+        ),
+    ]
+    render_table(c, procs)
+    out = buf.getvalue()
+    assert ":54321" in out
+    assert "987654" in out
+    assert "T3 Code (Beta)" in out
+    assert "very-long-workspace-project" in out
+    assert "Docker (PostgreSQL)" in out
+    assert "healthy" in out
+    assert "…" not in out
 
-    # 2. ScanAccessDenied -> EXIT_PERMISSION_DENIED (4)
+
+def test_cli_cmd_sanitizes_ansi_on_tty_and_preserves_when_piped() -> None:
+    malicious = ProcessInfo(
+        port=8000,
+        pid=555,
+        process_name="python",
+        cmdline=["python", "-c", "\x1b]52;c;ZGF0YQ==\x07\x1b[31mhi\x1b[0m"],
+        bind_address="127.0.0.1",
+        bind_scope="local",
+    )
+    with patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[malicious])):
+        with (
+            patch("portctl.cli._is_interactive_stdout", return_value=True),
+            patch("portctl.cli.copy_to_clipboard", return_value=True) as mock_copy,
+        ):
+            res_tty = runner.invoke(app, ["cmd", "8000", "--copy"])
+            assert res_tty.exit_code == EXIT_OK
+            assert "\x1b" not in res_tty.output
+            assert "\x07" not in res_tty.output
+            assert "hi" in res_tty.output
+            # Clipboard still receives the exact raw command text
+            assert "\x1b]52;c;ZGF0YQ==\x07" in mock_copy.call_args.args[0]
+
+        with patch("portctl.cli._is_interactive_stdout", return_value=False):
+            res_pipe = runner.invoke(app, ["cmd", "8000"])
+            assert res_pipe.exit_code == EXIT_OK
+            assert "\x1b]52;c;ZGF0YQ==\x07" in res_pipe.output
+            assert "\x1b[31mhi\x1b[0m" in res_pipe.output
+
+
+def test_cli_kill_exit_codes_and_pid_deduplication() -> None:
+    # Free port -> EXIT_NOT_FOUND (3)
+    with patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[])):
+        assert runner.invoke(app, ["kill", "9999"]).exit_code == EXIT_NOT_FOUND
+
+    # ScanAccessDenied -> EXIT_PERMISSION_DENIED (4)
     with patch("portctl.cli.scan_ports", side_effect=ScanAccessDenied()):
         assert runner.invoke(app, ["kill", "3000"]).exit_code == EXIT_PERMISSION_DENIED
         assert runner.invoke(app, ["--all"]).exit_code == EXIT_PERMISSION_DENIED
         assert runner.invoke(app, ["clean"]).exit_code == EXIT_PERMISSION_DENIED
 
-    # 3. kill_process permission_denied -> EXIT_PERMISSION_DENIED (4); failed -> EXIT_ERROR (1)
     p_dev = ProcessInfo(
         port=3000, pid=500, process_name="node", normalized_name="node",
         bind_address="127.0.0.1", bind_scope="local", create_time=1000.0,
@@ -312,7 +367,7 @@ def test_cli_exit_codes_confirmation_and_deduplication(monkeypatch: pytest.Monke
     ):
         assert runner.invoke(app, ["kill", "3000"]).exit_code == EXIT_ERROR
 
-    # 4. Dual-stack same PID + duplicate port args only signal PID ONCE
+    # Dual-stack same PID + duplicate port args only signal PID ONCE and forward defaults explicitly
     p_v4 = ProcessInfo(
         port=3000, pid=501, process_name="node", normalized_name="node",
         bind_address="127.0.0.1", bind_scope="local", create_time=1000.0,
@@ -327,41 +382,57 @@ def test_cli_exit_codes_confirmation_and_deduplication(monkeypatch: pytest.Monke
     ):
         res = runner.invoke(app, ["kill", "3000", "3000"])
         assert res.exit_code == EXIT_OK
-        mock_kill.assert_called_once()
+        mock_kill.assert_called_once_with(p_v4, force=False, dry_run=False, timeout=3.0, escalate=False)
 
-    # 5. Container proxy requires confirmation (non-interactive refuses without --yes; --yes allows)
+    # Custom --timeout and --escalate forwarded
+    with (
+        patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[p_dev])),
+        patch("portctl.cli.kill_process", return_value=("killed", "Escalated")) as mock_kill,
+    ):
+        res_esc = runner.invoke(app, ["kill", "3000", "--timeout", "1.5", "--escalate"])
+        assert res_esc.exit_code == EXIT_OK
+        mock_kill.assert_called_once_with(p_dev, force=False, dry_run=False, timeout=1.5, escalate=True)
+
+    # Invalid --timeout rejected
+    assert runner.invoke(app, ["kill", "3000", "--timeout", "0"]).exit_code == EXIT_ERROR
+    assert runner.invoke(app, ["kill", "3000", "--timeout", "-1"]).exit_code == EXIT_ERROR
+    assert runner.invoke(app, ["clean", "--timeout", "0"]).exit_code == EXIT_ERROR
+
+
+def test_cli_kill_confirmation_interactive_and_non_interactive() -> None:
+    p_dev = ProcessInfo(
+        port=3000, pid=500, process_name="node", normalized_name="node",
+        bind_address="127.0.0.1", bind_scope="local", create_time=1000.0,
+    )
     docker_p = ProcessInfo(
         port=5432, pid=600, process_name="com.docker.backend", normalized_name="com.docker.backend",
         bind_address="127.0.0.1", bind_scope="local", create_time=1000.0,
     )
+
     with (
         patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[docker_p])),
         patch("portctl.cli._is_interactive_stdin", return_value=False),
         patch("portctl.cli.kill_process", return_value=("killed", "Killed")) as mock_kill,
     ):
-        res_refused = runner.invoke(app, ["kill", "5432"])
-        assert res_refused.exit_code == EXIT_REFUSED
+        assert runner.invoke(app, ["kill", "5432"]).exit_code == EXIT_REFUSED
         mock_kill.assert_not_called()
 
-        res_yes = runner.invoke(app, ["kill", "5432", "--yes"])
-        assert res_yes.exit_code == EXIT_OK
+        assert runner.invoke(app, ["kill", "5432", "--yes"]).exit_code == EXIT_OK
         mock_kill.assert_called_once()
 
-    # 6. Interactive prompt declining vs approving --confirm
     with (
         patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[p_dev])),
         patch("portctl.cli._is_interactive_stdin", return_value=True),
         patch("portctl.cli.kill_process", return_value=("killed", "Killed")) as mock_kill,
     ):
-        res_no = runner.invoke(app, ["kill", "3000", "--confirm"], input="n\n")
-        assert res_no.exit_code == EXIT_REFUSED
+        assert runner.invoke(app, ["kill", "3000", "--confirm"], input="n\n").exit_code == EXIT_REFUSED
         mock_kill.assert_not_called()
 
-        res_yes = runner.invoke(app, ["kill", "3000", "--confirm"], input="y\n")
-        assert res_yes.exit_code == EXIT_OK
+        assert runner.invoke(app, ["kill", "3000", "--confirm"], input="y\n").exit_code == EXIT_OK
         mock_kill.assert_called_once()
 
-    # 7. clean refuses non-interactively without --yes; --yes deduplicates dual-stack PID
+
+def test_cli_clean_confirmation_and_deduplication() -> None:
     orphan_v4 = ProcessInfo(
         port=8000, pid=700, process_name="node", normalized_name="node",
         bind_address="127.0.0.1", bind_scope="local", status_label="orphaned", create_time=1000.0,
@@ -379,20 +450,22 @@ def test_cli_exit_codes_confirmation_and_deduplication(monkeypatch: pytest.Monke
         mock_kill.assert_not_called()
 
         assert runner.invoke(app, ["clean", "--yes"]).exit_code == EXIT_OK
-        mock_kill.assert_called_once()
+        mock_kill.assert_called_once_with(orphan_v4, force=False, dry_run=False, timeout=3.0, escalate=False)
 
-    # 8. Invalid --timeout rejected
-    assert runner.invoke(app, ["kill", "3000", "--timeout", "0"]).exit_code == EXIT_ERROR
-    assert runner.invoke(app, ["kill", "3000", "--timeout", "-1"]).exit_code == EXIT_ERROR
-    assert runner.invoke(app, ["clean", "--timeout", "0"]).exit_code == EXIT_ERROR
 
-    # 9. `--` is only stripped for `free`, NOT for `kill`; trailing args do not leak across calls
+def test_cli_free_trailing_command_isolation_and_recycled_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    p_dev = ProcessInfo(
+        port=3000, pid=500, process_name="node", normalized_name="node",
+        bind_address="127.0.0.1", bind_scope="local", create_time=1000.0,
+    )
+
+    # `--` is only stripped for `free`, NOT for `kill`
     monkeypatch.setattr(sys, "argv", ["portctl", "kill", "--", "-1"])
     with pytest.raises(SystemExit) as exc:
         _cli_entry()
     assert exc.value.code == EXIT_ERROR
 
-    # Trailing args after `free -- echo ok` do not leak into next `free` call
+    # Trailing args after `free -- echo once` do not leak into next `free` call
     with (
         patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[])),
         patch("portctl.cli.subprocess.run", return_value=subprocess.CompletedProcess(["echo"], 0)) as mock_run,
@@ -407,12 +480,12 @@ def test_cli_exit_codes_confirmation_and_deduplication(monkeypatch: pytest.Monke
         assert res_next.exit_code == EXIT_OK
         assert mock_run.call_count == 1
 
-    # 10. free treats recycled PID as non-freed and skips trailing command; --dry-run previews command
+    # free treats recycled PID (already_gone with recycled message) as non-freed and skips command
     with (
         patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[p_dev])),
         patch(
             "portctl.cli.kill_process",
-            return_value=("not_found", "node (PID 500) on port 3000 - PID was recycled, skipping"),
+            return_value=("already_gone", "node (PID 500) on port 3000 - PID was recycled, skipping"),
         ),
         patch("portctl.cli.subprocess.run") as mock_run,
     ):
@@ -434,14 +507,100 @@ def test_cli_exit_codes_confirmation_and_deduplication(monkeypatch: pytest.Monke
         mock_kill.assert_called_once()
         mock_run.assert_not_called()
 
-    # 11. kill forwards --timeout and --escalate to kill_process
+
+def test_dry_run_matches_real_run_refusal_and_permission_exit_codes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    docker_p = ProcessInfo(
+        port=5432, pid=600, process_name="com.docker.backend", normalized_name="com.docker.backend",
+        bind_address="127.0.0.1", bind_scope="local", create_time=1000.0,
+    )
+    p_dev = ProcessInfo(
+        port=3000, pid=500, process_name="node", normalized_name="node",
+        bind_address="127.0.0.1", bind_scope="local", create_time=1000.0,
+    )
+    orphan = ProcessInfo(
+        port=8000, pid=700, process_name="node", normalized_name="node",
+        bind_address="127.0.0.1", bind_scope="local", status_label="orphaned", create_time=1000.0,
+    )
+    zombie = ProcessInfo(
+        port=8001, pid=701, process_name="node", normalized_name="node",
+        bind_address="127.0.0.1", bind_scope="local", status_label="zombie", create_time=1000.0,
+    )
+
+    # 1. Container proxy dry-run non-interactive without --yes -> exit 5 (same as real run)
+    with (
+        patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[docker_p])),
+        patch("portctl.cli._is_interactive_stdin", return_value=False),
+    ):
+        res_ref = runner.invoke(app, ["kill", "5432", "--dry-run"])
+        assert res_ref.exit_code == EXIT_REFUSED
+        assert "would require confirmation" in res_ref.output
+        assert "--yes" in res_ref.output
+        assert "Would kill" not in res_ref.output
+
+        # With --yes -> exit 0 and "Would kill"
+        res_ok = runner.invoke(app, ["kill", "5432", "--dry-run", "--yes"])
+        assert res_ok.exit_code == EXIT_OK
+        assert "Would kill" in res_ok.output
+
+        # free --dry-run on container proxy without --yes -> exit 5 and skips command
+        monkeypatch.setattr(sys, "argv", ["portctl", "free", "5432", "--dry-run", "--", "echo", "hi"])
+        with pytest.raises(SystemExit) as free_exc:
+            _cli_entry()
+        assert free_exc.value.code == EXIT_REFUSED
+        cap = capsys.readouterr()
+        assert "Would run:" not in cap.out
+        assert "Would skip command" in cap.err
+
+    # 2. --confirm --dry-run non-interactive without --yes -> exit 5
     with (
         patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[p_dev])),
-        patch("portctl.cli.kill_process", return_value=("killed", "Escalated")) as mock_kill,
+        patch("portctl.cli._is_interactive_stdin", return_value=False),
     ):
-        res_esc = runner.invoke(app, ["kill", "3000", "--timeout", "1.5", "--escalate"])
-        assert res_esc.exit_code == EXIT_OK
-        mock_kill.assert_called_once_with(p_dev, force=False, dry_run=False, timeout=1.5, escalate=True)
+        res_conf = runner.invoke(app, ["kill", "3000", "--confirm", "--dry-run"])
+        assert res_conf.exit_code == EXIT_REFUSED
+        assert "would require confirmation" in res_conf.output
+
+    # 3. Zombie dry-run -> exit 5; root-owned process as non-root POSIX dry-run -> exit 4
+    with patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[zombie])):
+        assert runner.invoke(app, ["kill", "8001", "--dry-run"]).exit_code == EXIT_REFUSED
+
+    monkeypatch.setattr("portctl.killer.sys.platform", "linux")
+    monkeypatch.setattr("portctl.cli.sys.platform", "linux")
+    root_nginx = ProcessInfo(
+        port=80, pid=900, process_name="nginx", user="root", uid=0,
+        bind_address="0.0.0.0", bind_scope="public", create_time=1000.0,
+    )
+    with (
+        patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[root_nginx])),
+        patch("portctl.killer.os.geteuid", return_value=501, create=True),
+        patch("portctl.cli.os.geteuid", return_value=501, create=True),
+    ):
+        res_perm = runner.invoke(app, ["kill", "80", "--dry-run"])
+        assert res_perm.exit_code == EXIT_PERMISSION_DENIED
+        assert "Would kill" not in res_perm.output
+
+    # 4. clean --dry-run non-interactive without --yes -> exit 5; with --yes -> exit 0; interactive -> exit 0
+    with (
+        patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[orphan])),
+        patch("portctl.cli._is_interactive_stdin", return_value=False),
+    ):
+        res_clean_ref = runner.invoke(app, ["clean", "--dry-run"])
+        assert res_clean_ref.exit_code == EXIT_REFUSED
+        assert "--yes" in res_clean_ref.output
+
+        res_clean_yes = runner.invoke(app, ["clean", "--dry-run", "--yes"])
+        assert res_clean_yes.exit_code == EXIT_OK
+        assert "Would kill" in res_clean_yes.output
+
+    with (
+        patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[orphan])),
+        patch("portctl.cli._is_interactive_stdin", return_value=True),
+    ):
+        res_clean_tty = runner.invoke(app, ["clean", "--dry-run"])
+        assert res_clean_tty.exit_code == EXIT_OK
+        assert "Would prompt for confirmation" in res_clean_tty.output
 
 
 def test_cli_cmd_open_copy_edge_cases() -> None:

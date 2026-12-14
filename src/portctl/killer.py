@@ -410,6 +410,24 @@ def kill_process(
             )
         return ("failed", f"Cannot verify identity of {label} (missing start time)")
 
+    if info.status_label == "zombie":
+        return ("skipped", f"{label} is already a zombie process")
+
+    if sys.platform != "win32":
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None:
+            euid = geteuid()
+            if euid != 0 and (
+                (info.uid is not None and info.uid != euid)
+                or (info.uid is None and info.user is not None and is_foreign_owner(info.user))
+            ):
+                owner_label = info.user or f"UID {info.uid}"
+                return (
+                    "permission_denied",
+                    f"Port {info.port} - permission denied: {info.process_name} (PID {info.pid}) "
+                    f"is owned by {owner_label} (try sudo)",
+                )
+
     if dry_run:
         return ("dry_run", f"Would kill {label}")
 

@@ -128,6 +128,21 @@ def render_privilege_hint(console: Console) -> None:
         console.print("[yellow]! Run with sudo for full visibility.[/]")
 
 
+def _wide_non_tty_console(console: Console) -> Console:
+    """Return a wide console when stdout is not a TTY so piped output is never truncated."""
+    if console.is_terminal:
+        return console
+    return Console(
+        file=console.file,
+        force_terminal=False,
+        color_system=None,
+        no_color=console.no_color,
+        width=max(console.width, 10_000),
+        soft_wrap=True,
+        legacy_windows=console.legacy_windows,
+    )
+
+
 def render_table(
     console: Console,
     processes: list[ProcessInfo],
@@ -187,7 +202,8 @@ def render_table(
         ])
         table.add_row(*row)
 
-    console.print(table)
+    target_console = _wide_non_tty_console(console)
+    target_console.print(table)
 
     # Footer hints
     count = len(processes)
@@ -203,7 +219,7 @@ def render_table(
     if not show_all:
         parts.append("[bold]--all[/bold] to show everything")
 
-    console.print(f"\n[dim]  {f'  {_DOT}  '.join(parts)}[/]")
+    target_console.print(f"\n[dim]  {f'  {_DOT}  '.join(parts)}[/]")
 
 
 def render_inspect(
@@ -254,7 +270,8 @@ def render_inspect(
             prefix = arrow if i == 0 else f"{'  ' * (i - 1)}  {branch}"
             lines.append(f"  {prefix} {safe_markup(name)} ({pid})")
 
-    console.print(Panel(
+    target_console = _wide_non_tty_console(console)
+    target_console.print(Panel(
         "\n".join(lines),
         title=f"Port :{info.port}",
         border_style="cyan",
@@ -263,7 +280,7 @@ def render_inspect(
     ))
 
     # Hint footer
-    console.print(
+    target_console.print(
         f"\n[dim]  Run [bold]portctl kill {info.port}[/bold] to stop"
         f"  {_DOT}  [bold]portctl cmd {info.port}[/bold] to see startup command[/]"
     )
