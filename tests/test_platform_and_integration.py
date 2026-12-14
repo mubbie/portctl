@@ -158,11 +158,16 @@ def test_linux_platform_code_paths(monkeypatch: pytest.MonkeyPatch) -> None:
 
     # 5. Linux sudo user risk detection (euid=0, SUDO_USER=alice, target owned by root)
     monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.delenv("SUDO_UID", raising=False)
     with patch("portctl.killer.os.geteuid", return_value=0, create=True):
         reasons = kill_risk_reasons(ProcessInfo(port=80, pid=400, process_name="nginx", user="root"))
         assert any("owned by root" in r for r in reasons)
-        # Alice's own process under `sudo` is not flagged as foreign
+        # Alice's own process under `sudo` is not flagged as foreign (even without pwd module)
         assert kill_risk_reasons(ProcessInfo(port=3000, pid=401, process_name="node", user="alice")) == []
+        with patch("portctl.killer.pwd", None):
+            assert kill_risk_reasons(ProcessInfo(port=3000, pid=401, process_name="node", user="alice")) == []
+            reasons_no_pwd = kill_risk_reasons(ProcessInfo(port=80, pid=400, process_name="nginx", user="root"))
+            assert any("owned by root" in r for r in reasons_no_pwd)
 
 
 # ---------------------------------------------------------------------------

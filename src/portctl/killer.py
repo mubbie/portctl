@@ -179,7 +179,9 @@ def _get_invoking_uid() -> Optional[int]:
         if sudo_uid and sudo_uid.isascii() and sudo_uid.isdigit():
             return int(sudo_uid)
         sudo_user = os.environ.get("SUDO_USER")
-        if sudo_user and pwd is not None:
+        if sudo_user:
+            if pwd is None:
+                return None
             try:
                 return int(pwd.getpwnam(sudo_user).pw_uid)
             except KeyError:
