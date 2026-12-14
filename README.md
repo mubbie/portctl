@@ -136,17 +136,22 @@ portctl 8000-9000          # Show which ports are in use
 ### Kill processes
 
 ```bash
-portctl kill 3000          # Kill process on port 3000
-portctl kill 3000 8080     # Kill multiple ports
-portctl kill 3000 --force  # Force kill (SIGKILL)
+portctl kill 3000            # Graceful SIGTERM (waits 3s)
+portctl kill 3000 8080       # Kill multiple ports
+portctl kill 3000 --escalate # SIGTERM first, then SIGKILL if it does not exit
+portctl kill 3000 --timeout 5  # Wait up to 5s before timing out or escalating
+portctl kill 3000 --force    # Force kill immediately (SIGKILL)
+portctl kill 3000 --confirm  # Prompt before killing
+portctl kill 3000 --yes      # Confirm risky targets (container proxies, other users) non-interactively
 portctl kill 3000 --dry-run  # Preview without killing
 ```
 
 ### Free a port and run a command
 
 ```bash
-portctl free 3000 -- npm start      # Kill port 3000, then run npm start
+portctl free 3000 -- npm start               # Kill port 3000, then run npm start
 portctl free 3000 5432 -- docker compose up  # Free multiple, then run
+portctl free 3000 --escalate -- npm start    # Escalate to SIGKILL if needed
 ```
 
 ### Show startup command
@@ -168,9 +173,21 @@ portctl --version          # Show installed version
 ```bash
 portctl open 3000          # Open http://localhost:3000 in browser
 portctl copy 3000          # Copy http://localhost:3000 to clipboard
-portctl clean              # Kill orphaned/zombie dev processes
+portctl clean              # Prompt and kill orphaned/zombie dev processes
+portctl clean --yes        # Kill without interactive confirmation (for scripts)
 portctl clean --dry-run    # Preview without killing
 ```
+
+### Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| `0`  | Success |
+| `1`  | Failure (kill timeout, invalid input, command or clipboard error) |
+| `2`  | CLI usage error |
+| `3`  | No listening process found on requested port(s) |
+| `4`  | Permission denied (scan or signal blocked by OS) |
+| `5`  | Refused or cancelled (protected/ancestor/zombie process, or confirmation declined / missing `--yes`) |
 
 ## Features
 
@@ -178,7 +195,7 @@ portctl clean --dry-run    # Preview without killing
 - **Framework detection** - identifies Next.js, Vite, Django, FastAPI, Flask, Express, and 20+ others
 - **Project detection** - finds project root and name from package.json, pyproject.toml, Cargo.toml, etc.
 - **Smart filtering** - shows only dev processes by default, use `--all` for everything
-- **Protected processes** - refuses to kill system-critical processes (systemd, lsass, etc.)
+- **Process safety** - verifies PID creation time against PID reuse, refuses to kill system-critical processes or its own ancestor shell/session, and requires confirmation for container proxies, foreign-owned processes, and `clean`
 - **Git branch** - shows which branch each process is running from
 
 Framework, project, and protected processes detection can be expanded to cover more cases.
@@ -187,9 +204,9 @@ Framework, project, and protected processes detection can be expanded to cover m
 
 | Platform | Status |
 |----------|--------|
-| macOS    | Supported (use `sudo` for full visibility) |
-| Linux    | Supported |
-| Windows  | Supported (run as admin recommended for full PID visibility) |
+| macOS    | Supported (inspects your own processes without `sudo`; use `sudo` for full visibility across all users) |
+| Linux    | Supported (use `sudo` to resolve PIDs owned by other users) |
+| Windows  | Supported (run as Administrator for full PID visibility) |
 
 ## License
 
