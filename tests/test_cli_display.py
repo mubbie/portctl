@@ -729,9 +729,15 @@ def test_shared_socket_parent_child_kill_exits_0_when_child_already_gone() -> No
 
 
 def test_help_epilog_documents_exit_codes_and_non_interactive_refusal() -> None:
-    for args in (["--help"], ["kill", "--help"], ["free", "--help"], ["clean", "--help"]):
-        res = runner.invoke(app, args)
-        assert res.exit_code == EXIT_OK
-        assert "Exit codes:" in res.output
-        assert "--yes" in res.output
-        assert "5" in res.output
+    env_variants: tuple[dict[str, str], ...] = (
+        {"CI": "true", "GITHUB_ACTIONS": "true", "TERM": "xterm", "COLUMNS": "80"},
+        {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "80"},
+    )
+    for env in env_variants:
+        for args in (["--help"], ["kill", "--help"], ["free", "--help"], ["clean", "--help"]):
+            res = runner.invoke(app, args, env=env)
+            assert res.exit_code == EXIT_OK
+            plain = " ".join(sanitize_terminal_text(res.output).split())
+            assert "Exit codes:" in plain
+            assert "--yes" in plain
+            assert "exit code 5" in plain

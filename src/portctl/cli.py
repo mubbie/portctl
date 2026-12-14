@@ -59,9 +59,9 @@ EXIT_REFUSED = 5
 
 _HELP_EPILOG = (
     "Exit codes: 0 ok, 1 error, 2 usage, 3 not found, "
-    "4 permission denied / uninspectable port, 5 refused or cancelled. "
-    "Non-interactive kills of container proxies or other users' processes, and non-interactive `clean`, "
-    "refuse with exit code 5 unless --yes is passed."
+    "4 permission denied / uninspectable port, 5 refused or cancelled.\n\n"
+    "Non-interactive kills of container proxies or other users' processes, "
+    "and non-interactive `clean`, refuse with exit code 5 unless --yes is passed."
 )
 
 app = typer.Typer(
