@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import socket
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -10,7 +12,7 @@ from unittest.mock import MagicMock, patch
 import psutil
 import pytest
 
-from portctl.killer import kill_process
+from portctl.killer import kill_process, kill_risk_reasons
 from portctl.scanner import (
     ProcessInfo,
     ScanAccessDenied,
@@ -23,10 +25,19 @@ from portctl.scanner import (
 
 def test_bind_label() -> None:
     assert bind_label("127.0.0.1") == "local"
+    assert bind_label("127.0.0.2") == "local"
+    assert bind_label("127.0.1.1") == "local"
     assert bind_label("::1") == "local"
+    assert bind_label("::1%lo0") == "local"
+    assert bind_label("::ffff:127.0.0.1") == "local"
     assert bind_label("0.0.0.0") == "public"
     assert bind_label("::") == "public"
+    assert bind_label("0:0:0:0:0:0:0:0") == "public"
+    assert bind_label("::ffff:0.0.0.0") == "public"
     assert bind_label("10.0.0.5") == "10.0.0.5"
+    assert bind_label("fe80::1%en0") == "fe80::1%en0"
+    assert bind_label("") == ""
+    assert bind_label("not-an-ip") == "not-an-ip"
 
 
 def test_get_process_info_edge_cases() -> None:
@@ -107,9 +118,141 @@ def test_scan_ports_mocked() -> None:
         res_all = scan_ports(show_all=True)
         assert [p.port for p in res_all.processes] == [3000, 22]
 
-    with patch("portctl.scanner.psutil.net_connections", side_effect=psutil.AccessDenied()):
+    # Partial fallback when net_connections raises AccessDenied (e.g. macOS without sudo)
+    ok_proc = MagicMock()
+    ok_proc.pid = 101
+    ok_proc.net_connections.return_value = [
+        SimpleNamespace(
+            status="LISTEN",
+            type=socket.SOCK_STREAM,
+            laddr=SimpleNamespace(ip="127.0.0.1", port=3000),
+        )
+    ]
+    denied_proc = MagicMock()
+    denied_proc.pid = 1
+    denied_proc.net_connections.side_effect = psutil.AccessDenied(1)
+
+    with (
+        patch("portctl.scanner.psutil.net_connections", side_effect=psutil.AccessDenied()),
+        patch("portctl.scanner.psutil.process_iter", return_value=[denied_proc, ok_proc]),
+        patch("portctl.scanner.get_process_info", side_effect=fake_get_info),
+    ):
+        res_fallback = scan_ports(show_all=False)
+        assert res_fallback.pids_missing is True
+        assert [p.port for p in res_fallback.processes] == [3000]
+
+    # Total access denial raises ScanAccessDenied
+    with (
+        patch("portctl.scanner.psutil.net_connections", side_effect=psutil.AccessDenied()),
+        patch("portctl.scanner.psutil.process_iter", return_value=[denied_proc]),
+    ):
         with pytest.raises(ScanAccessDenied):
             scan_ports()
+
+    with (
+        patch("portctl.scanner.psutil.net_connections", side_effect=psutil.AccessDenied()),
+        patch("portctl.scanner.psutil.process_iter", side_effect=psutil.AccessDenied()),
+    ):
+        with pytest.raises(ScanAccessDenied):
+            scan_ports()
+
+
+def test_scan_ports_filtering_caching_udp_and_mid_scan_exit() -> None:
+    # UDP and non-LISTEN connections are ignored; 2-tuple laddr and invalid port handled
+    conns = [
+        SimpleNamespace(status="LISTEN", type=socket.SOCK_STREAM, laddr=("127.0.0.1", 3000), pid=500),
+        SimpleNamespace(status="LISTEN", type=socket.SOCK_STREAM, laddr=("::1", 3000), pid=500),
+        SimpleNamespace(status="LISTEN", type=socket.SOCK_STREAM, laddr=("127.0.0.1", 4000), pid=501),
+        SimpleNamespace(status="LISTEN", type=socket.SOCK_DGRAM, laddr=("127.0.0.1", 5353), pid=500),
+        SimpleNamespace(status="TIME_WAIT", type=socket.SOCK_STREAM, laddr=("127.0.0.1", 5000), pid=500),
+        SimpleNamespace(status="LISTEN", type=socket.SOCK_STREAM, laddr=("127.0.0.1", 0), pid=500),
+    ]
+
+    fake_p500 = MagicMock()
+    fake_p500.name.return_value = "node"
+    fake_p500.cmdline.return_value = ["node", "server.js"]
+    fake_p500.cwd.return_value = None
+    fake_p500.create_time.return_value = 1000.0
+    fake_p500.memory_info.return_value = SimpleNamespace(rss=2048)
+    fake_p500.ppid.return_value = 400
+    fake_p500.status.return_value = psutil.STATUS_RUNNING
+    fake_p500.username.return_value = "dev"
+
+    # Process 501 exits mid-scan while reading cmdline
+    fake_p501 = MagicMock()
+    fake_p501.name.return_value = "python"
+    fake_p501.cmdline.side_effect = psutil.NoSuchProcess(501)
+
+    with (
+        patch("portctl.scanner.psutil.net_connections", return_value=conns),
+        patch(
+            "portctl.scanner.psutil.Process",
+            side_effect=lambda pid: fake_p500 if pid == 500 else fake_p501,
+        ) as mock_proc,
+        patch("portctl.scanner.psutil.pid_exists", return_value=True),
+    ):
+        # Full scan: PID 500 instantiated only ONCE despite two sockets; PID 501 skipped cleanly (no ghost!)
+        res = scan_ports(show_all=True)
+        assert len(res.processes) == 2
+        assert {p.bind_address for p in res.processes} == {"127.0.0.1", "::1"}
+        assert [c.args[0] for c in mock_proc.call_args_list].count(500) == 1
+
+        # Targeted scan by port never touches unrelated PID 501
+        mock_proc.reset_mock()
+        res_targeted = scan_ports(show_all=True, ports={3000})
+        assert len(res_targeted.processes) == 2
+        assert all(c.args[0] == 500 for c in mock_proc.call_args_list)
+
+
+def test_docker_proxy_not_marked_orphaned_and_zombie_preserved() -> None:
+    docker_proc = MagicMock()
+    docker_proc.name.return_value = "com.docker.backend"
+    docker_proc.cmdline.return_value = ["com.docker.backend"]
+    docker_proc.cwd.return_value = None
+    docker_proc.create_time.return_value = 1000.0
+    docker_proc.memory_info.return_value = SimpleNamespace(rss=4096)
+    docker_proc.ppid.return_value = 1
+    docker_proc.status.return_value = psutil.STATUS_RUNNING
+    docker_proc.username.return_value = "dev"
+
+    with patch("portctl.scanner.psutil.Process", return_value=docker_proc):
+        info = get_process_info(200, 5432, "127.0.0.1")
+        assert info is not None
+        assert info.framework == "Docker (PostgreSQL)"
+        assert info.status_label == "healthy"
+
+    # ZombieProcess during attribute read keeps status_label="zombie" instead of dropping process
+    zombie_proc = MagicMock()
+    zombie_proc.name.return_value = "node"
+    zombie_proc.cmdline.side_effect = psutil.ZombieProcess(201)
+    zombie_proc.cwd.side_effect = psutil.ZombieProcess(201)
+    zombie_proc.create_time.return_value = 1000.0
+    zombie_proc.memory_info.side_effect = psutil.ZombieProcess(201)
+    zombie_proc.ppid.return_value = 100
+    zombie_proc.status.return_value = psutil.STATUS_ZOMBIE
+    zombie_proc.username.return_value = "dev"
+
+    with patch("portctl.scanner.psutil.Process", return_value=zombie_proc):
+        zinfo = get_process_info(201, 3000, "127.0.0.1")
+        assert zinfo is not None
+        assert zinfo.status_label == "zombie"
+
+
+def test_psutil_59_connections_fallback() -> None:
+    legacy_proc = MagicMock(spec=["pid", "connections"])
+    legacy_proc.pid = 777
+    legacy_proc.connections.return_value = [
+        SimpleNamespace(status="LISTEN", type=socket.SOCK_STREAM, laddr=("127.0.0.1", 8080)),
+    ]
+    fake_info = ProcessInfo(port=8080, pid=777, process_name="node", normalized_name="node")
+    with (
+        patch("portctl.scanner.psutil.net_connections", side_effect=psutil.AccessDenied()),
+        patch("portctl.scanner.psutil.process_iter", return_value=[legacy_proc]),
+        patch("portctl.scanner.get_process_info", return_value=fake_info),
+    ):
+        res = scan_ports(show_all=True)
+        assert [p.port for p in res.processes] == [8080]
+        legacy_proc.connections.assert_called_once_with(kind="tcp")
 
 
 def test_get_process_tree_guards() -> None:
@@ -187,19 +330,146 @@ def test_kill_process_safety_and_mocked_signals() -> None:
         status, _ = kill_process(info, force=False)
         assert status == "not_found"
 
-    # AccessDenied returns failed
+    # AccessDenied returns permission_denied
     denied = MagicMock()
     denied.create_time.return_value = 1000.0
     denied.terminate.side_effect = psutil.AccessDenied(999999)
     with patch("portctl.killer.psutil.Process", return_value=denied):
         status, _ = kill_process(info, force=False)
-        assert status == "failed"
+        assert status == "permission_denied"
 
 
 def test_unverifiable_process_is_never_signalled() -> None:
+    # Missing or non-finite create_time refuses to signal even with force=True
+    for bad_ctime in (None, math.nan, math.inf):
+        missing = ProcessInfo(port=3000, pid=999999, process_name="node", create_time=bad_ctime)
+        with patch("portctl.killer.psutil.Process") as process:
+            status, msg = kill_process(missing, force=True)
+            assert status == "failed"
+            assert "identity" in msg
+            process.assert_not_called()
+
     info = ProcessInfo(port=3000, pid=999999, process_name="node", create_time=1000.0)
     with patch("portctl.killer.psutil.Process") as process:
         process.return_value.create_time.side_effect = psutil.AccessDenied(999999)
-        assert kill_process(info, force=True)[0] == "failed"
+        assert kill_process(info, force=True)[0] == "permission_denied"
         process.return_value.kill.assert_not_called()
         process.return_value.terminate.assert_not_called()
+
+
+def test_killer_ancestors_protected_zombies_and_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Parent shell and deeper ancestor processes are refused even with force=True or dry_run=True
+    parent_info = ProcessInfo(port=3000, pid=os.getppid(), process_name="zsh", create_time=1000.0)
+    status, msg = kill_process(parent_info, force=True)
+    assert status == "skipped"
+    assert "ancestor" in msg
+
+    with patch("portctl.killer._get_ancestor_pids", return_value={44444, 1}):
+        anc = ProcessInfo(port=3773, pid=44444, process_name="tmux", create_time=1000.0)
+        assert kill_process(anc, dry_run=True)[0] == "skipped"
+        assert kill_process(anc, force=True)[0] == "skipped"
+
+    # Protected PID 1 (POSIX) refused even with unknown name
+    monkeypatch.setattr("portctl.killer.sys.platform", "darwin")
+    p1 = ProcessInfo(port=8021, pid=1, process_name="unknown", create_time=1.0)
+    assert kill_process(p1, force=True)[0] == "skipped"
+
+    # Stale scan name caught by live proc.name() protected check
+    stale = ProcessInfo(port=22, pid=88888, process_name="node", create_time=1000.0)
+    live_sshd = MagicMock()
+    live_sshd.create_time.return_value = 1000.0
+    live_sshd.name.return_value = "sshd"
+    with patch("portctl.killer.psutil.Process", return_value=live_sshd):
+        status, msg = kill_process(stale, force=True)
+        assert status == "skipped"
+        assert "protected" in msg
+        live_sshd.kill.assert_not_called()
+
+    # Zombie process skipped immediately without signalling or waiting
+    zombie = MagicMock()
+    zombie.create_time.return_value = 1000.0
+    zombie.name.return_value = "node"
+    zombie.status.return_value = psutil.STATUS_ZOMBIE
+    zombie.ppid.return_value = 1234
+    with patch("portctl.killer.psutil.Process", return_value=zombie):
+        status, msg = kill_process(stale)
+        assert status == "skipped"
+        assert "zombie" in msg
+        assert "1234" in msg
+        zombie.terminate.assert_not_called()
+        zombie.wait.assert_not_called()
+
+    # Escalation: SIGTERM times out -> re-verifies create_time -> SIGKILL succeeds
+    stubborn = MagicMock()
+    stubborn.create_time.return_value = 1000.0
+    stubborn.name.return_value = "node"
+    stubborn.status.return_value = psutil.STATUS_RUNNING
+    stubborn.wait.side_effect = [psutil.TimeoutExpired(1.0), None]
+    with patch("portctl.killer.psutil.Process", return_value=stubborn):
+        status, msg = kill_process(stale, timeout=1.0, escalate=True)
+        assert status == "killed"
+        assert "Escalated" in msg
+        stubborn.terminate.assert_called_once()
+        stubborn.kill.assert_called_once()
+
+    # Escalation with PID reuse during SIGTERM wait MUST NOT send SIGKILL
+    recycled_mid_wait = MagicMock()
+    recycled_mid_wait.create_time.side_effect = [1000.0, 2000.0]
+    recycled_mid_wait.name.return_value = "node"
+    recycled_mid_wait.status.return_value = psutil.STATUS_RUNNING
+    recycled_mid_wait.wait.side_effect = psutil.TimeoutExpired(1.0)
+    with patch("portctl.killer.psutil.Process", return_value=recycled_mid_wait):
+        status, msg = kill_process(stale, timeout=1.0, escalate=True)
+        assert status == "not_found"
+        assert "recycled" in msg
+        recycled_mid_wait.terminate.assert_called_once()
+        recycled_mid_wait.kill.assert_not_called()
+
+    # Process turning zombie after SIGTERM returns killed without futile SIGKILL
+    turned_zombie = MagicMock()
+    turned_zombie.create_time.return_value = 1000.0
+    turned_zombie.name.return_value = "node"
+    turned_zombie.status.side_effect = [psutil.STATUS_RUNNING, psutil.STATUS_ZOMBIE]
+    turned_zombie.wait.side_effect = psutil.TimeoutExpired(1.0)
+    with patch("portctl.killer.psutil.Process", return_value=turned_zombie):
+        status, msg = kill_process(stale, timeout=1.0, escalate=True)
+        assert status == "killed"
+        assert "zombie" in msg
+        turned_zombie.kill.assert_not_called()
+
+    # Non-root POSIX fails fast on foreign UID without signalling
+    foreign = MagicMock()
+    foreign.create_time.return_value = 1000.0
+    foreign.name.return_value = "nginx"
+    foreign.status.return_value = psutil.STATUS_RUNNING
+    foreign.uids.return_value = SimpleNamespace(real=0, effective=0, saved=0)
+    foreign.username.return_value = "root"
+    foreign_info = ProcessInfo(port=80, pid=88889, process_name="nginx", create_time=1000.0, user="root")
+    with (
+        patch("portctl.killer.psutil.Process", return_value=foreign),
+        patch("portctl.killer.os.geteuid", return_value=501, create=True),
+    ):
+        status, msg = kill_process(foreign_info)
+        assert status == "permission_denied"
+        assert "owned by root" in msg
+        foreign.terminate.assert_not_called()
+
+    # Invalid timeout rejected
+    with pytest.raises(ValueError):
+        kill_process(stale, timeout=0)
+    with pytest.raises(ValueError):
+        kill_process(stale, timeout=-2.0)
+    with pytest.raises(ValueError):
+        kill_process(stale, timeout=float("nan"))
+
+    # Risk assessment flags container proxies and foreign owners
+    docker_info = ProcessInfo(port=5432, pid=700, process_name="com.docker.backend", user="alice")
+    with patch("portctl.killer._get_invoking_user", return_value="alice"):
+        reasons = kill_risk_reasons(docker_info)
+        assert any("container proxy" in r for r in reasons)
+        assert not any("owned by" in r for r in reasons)
+
+    root_info = ProcessInfo(port=80, pid=701, process_name="nginx", user="root")
+    with patch("portctl.killer._get_invoking_user", return_value="alice"):
+        reasons = kill_risk_reasons(root_info)
+        assert any("owned by root" in r for r in reasons)
