@@ -136,18 +136,25 @@ portctl 8000-9000          # Show which ports are in use
 ### Kill processes
 
 ```bash
-portctl kill 3000          # Kill process on port 3000
-portctl kill 3000 8080     # Kill multiple ports
-portctl kill 3000 --force  # Force kill (SIGKILL)
+portctl kill 3000            # Graceful SIGTERM (waits 3s)
+portctl kill 3000 8080       # Kill multiple ports
+portctl kill 3000 --escalate # SIGTERM first, then SIGKILL if it does not exit
+portctl kill 3000 --timeout 5  # Wait up to 5s before timing out or escalating
+portctl kill 3000 --force    # Force kill immediately (SIGKILL)
+portctl kill 3000 --confirm  # Prompt before killing
+portctl kill 3000 --yes      # Confirm risky targets (container proxies, other users) non-interactively
 portctl kill 3000 --dry-run  # Preview without killing
 ```
 
 ### Free a port and run a command
 
 ```bash
-portctl free 3000 -- npm start      # Kill port 3000, then run npm start
+portctl free 3000 -- npm start               # Kill port 3000, then run npm start
 portctl free 3000 5432 -- docker compose up  # Free multiple, then run
+portctl free 3000 --escalate -- npm start    # Escalate to SIGKILL if needed
 ```
+
+If any requested port cannot be freed (including ports held by uninspectable processes or refused confirmations), the trailing command is not run and `portctl` exits with its own error code. Once all ports are freed, the command runs and its exit code is passed through verbatim (see [Exit Codes](#exit-codes)).
 
 ### Show startup command
 
@@ -155,6 +162,8 @@ portctl free 3000 5432 -- docker compose up  # Free multiple, then run
 portctl cmd 3000           # Print the command that started the process
 portctl cmd 3000 --copy    # Copy it to clipboard
 ```
+
+When stdout is a terminal, `portctl cmd` strips ANSI escape sequences and control characters to prevent terminal injection; when piped (or copied with `--copy`), the exact command text is preserved.
 
 ### Update & version
 
@@ -168,9 +177,34 @@ portctl --version          # Show installed version
 ```bash
 portctl open 3000          # Open http://localhost:3000 in browser
 portctl copy 3000          # Copy http://localhost:3000 to clipboard
-portctl clean              # Kill orphaned/zombie dev processes
+portctl clean              # Preview and prompt to kill orphaned/zombie dev processes
 portctl clean --dry-run    # Preview without killing
+portctl clean --yes        # Kill without interactive confirmation (preview with --dry-run first)
 ```
+
+`clean` uses conservative positive-evidence orphan detection: on POSIX, it only flags a dev runtime or framework process as orphaned when it has been reparented (or lost its parent), is not managed by `launchd` (session 1), `systemd` (`.service` unit), or `setsid()` (its own session leader), and its original process-group or session leader has exited. Having `ppid == 1` alone (such as Homebrew/`launchd` agents or `systemd` services) never marks a process as orphaned. On Windows, `clean` only targets zombie processes.
+
+### Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| `0`  | Success (including targets that had already exited after scanning) |
+| `1`  | Failure (kill timeout, invalid input, command launch or clipboard error) |
+| `2`  | CLI usage error |
+| `3`  | No listening process found on requested port(s) at scan time (`kill`, `cmd`) |
+| `4`  | Permission denied (scan blocked, port held by an uninspectable process, or OS signal denied) |
+| `5`  | Refused or cancelled (protected/ancestor/zombie process, or confirmation declined / missing `--yes` in non-interactive mode, including `--dry-run`) |
+
+**`free -- <cmd>` exit codes:** If freeing any port fails, `portctl free` skips `<cmd>` and exits with portctl's own code (`1`, `4`, or `5`). Once all ports are freed (or already free), `portctl free` executes `<cmd>` and passes through `<cmd>`'s exit code directly (or exits `1` if `<cmd>` cannot be launched). A non-zero exit code such as `3`, `4`, or `5` after `Running: ...` therefore comes from `<cmd>`, not `portctl`.
+
+### Changes in the next release
+
+Notable breaking changes compared to `0.2.1`:
+
+- `portctl kill` on a free port now exits `3` instead of `0`.
+- Permission errors (including uninspectable ports) now exit `4` and refused or cancelled kills now exit `5` instead of `1`.
+- Non-interactive kills of other users' processes or container proxies, as well as non-interactive `portctl clean`, now refuse with exit `5` unless `--yes` is passed (`--dry-run` mirrors the refusal).
+- Diagnostic notices, privilege hints, warnings, and errors moved from `stdout` to `stderr`.
 
 ## Features
 
@@ -178,7 +212,7 @@ portctl clean --dry-run    # Preview without killing
 - **Framework detection** - identifies Next.js, Vite, Django, FastAPI, Flask, Express, and 20+ others
 - **Project detection** - finds project root and name from package.json, pyproject.toml, Cargo.toml, etc.
 - **Smart filtering** - shows only dev processes by default, use `--all` for everything
-- **Protected processes** - refuses to kill system-critical processes (systemd, lsass, etc.)
+- **Process safety** - verifies PID creation time against PID reuse, refuses to kill platform-specific system processes or verified ancestor processes, and requires confirmation for container proxies, foreign-owned processes, and `clean`
 - **Git branch** - shows which branch each process is running from
 
 Framework, project, and protected processes detection can be expanded to cover more cases.
@@ -187,9 +221,9 @@ Framework, project, and protected processes detection can be expanded to cover m
 
 | Platform | Status |
 |----------|--------|
-| macOS    | Supported (use `sudo` for full visibility) |
-| Linux    | Supported |
-| Windows  | Supported (run as admin recommended for full PID visibility) |
+| macOS    | Supported (inspects your own processes without `sudo` and detects uninspectable ports; use `sudo` for full visibility across all users) |
+| Linux    | Supported (detects all listening ports; use `sudo` to resolve and signal PIDs owned by other users) |
+| Windows  | Supported (run as Administrator for full PID visibility and elevated process control) |
 
 ## License
 
