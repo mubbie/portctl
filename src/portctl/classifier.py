@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from portctl.scanner import ProcessInfo
 
-from portctl.frameworks import KNOWN_RUNTIMES, is_docker_process
+from portctl.frameworks import is_docker_process, is_known_runtime
 
 
 def _signal_has_project_root(proc: ProcessInfo) -> bool:
@@ -19,9 +19,7 @@ def _signal_has_project_root(proc: ProcessInfo) -> bool:
 
 
 def _signal_known_runtime(proc: ProcessInfo) -> bool:
-    if not proc.normalized_name:
-        return False
-    return proc.normalized_name in KNOWN_RUNTIMES
+    return is_known_runtime(proc.normalized_name)
 
 
 def _signal_docker_process(proc: ProcessInfo) -> bool:

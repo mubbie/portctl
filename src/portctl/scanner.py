@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
+import socket
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import psutil
 
@@ -15,6 +17,7 @@ from portctl.classifier import is_dev_process
 from portctl.frameworks import (
     detect_framework,
     find_project_root,
+    is_docker_process,
     project_name_from_root,
 )
 from portctl.utils import normalize_process_name
@@ -43,82 +46,245 @@ class ProcessInfo:
     create_time: Optional[float] = None
 
 
+@dataclass
+class _PidSnapshot:
+    """Cached process metadata shared across multiple sockets of the same PID."""
+
+    pid: int
+    process_name: Optional[str]
+    normalized_name: Optional[str]
+    cmdline: Optional[list[str]]
+    cwd: Optional[str]
+    project_root: Optional[Path]
+    project_name: Optional[str]
+    framework: Optional[str]
+    is_docker: bool
+    uptime_seconds: float
+    memory_bytes: int
+    ppid: Optional[int]
+    status_label: str
+    user: Optional[str]
+    create_time: Optional[float]
+    access_denied: bool = False
+
+
 def bind_label(ip: str) -> str:
     """Classify a bind address: 'local' for loopback, 'public' for wildcard, or the raw IP."""
-    if ip in ("127.0.0.1", "::1"):
+    if not ip:
+        return ""
+    raw = ip.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return ip
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:
         return "local"
-    if ip in ("0.0.0.0", "::"):
+    if addr.is_unspecified:
         return "public"
     return ip
 
 
-def _safe_proc_attr(proc: psutil.Process, attr: str, default=None):
+def _read_proc_attr(proc: psutil.Process, attr: str) -> tuple[Any, str]:
+    """Read a psutil.Process attribute, distinguishing gone vs zombie vs access denied."""
     try:
         val = getattr(proc, attr)
-        return val() if callable(val) else val
-    except (psutil.AccessDenied, psutil.ZombieProcess, psutil.NoSuchProcess, OSError):
-        return default
-
-
-def get_process_info(pid: int, port: int, bind_ip: str) -> Optional[ProcessInfo]:
-    """Build a ProcessInfo for a given PID and port."""
-    if pid == 0:
-        return ProcessInfo(
-            port=port, pid=0, process_name="[unknown]",
-            bind_address=bind_ip, bind_scope=bind_label(bind_ip),
-        )
-
-    try:
-        proc = psutil.Process(pid)
+        return (val() if callable(val) else val, "ok")
+    except psutil.ZombieProcess:
+        return (None, "zombie")
     except psutil.NoSuchProcess:
-        return None
+        return (None, "gone")
     except psutil.AccessDenied:
-        return ProcessInfo(
-            port=port, pid=pid, process_name="[access denied]",
-            bind_address=bind_ip, bind_scope=bind_label(bind_ip),
+        return (None, "denied")
+    except OSError:
+        return (None, "error")
+
+
+def _pid_exists_cached(ppid: int, cache: Optional[dict[int, bool]]) -> bool:
+    if cache is None:
+        return bool(psutil.pid_exists(ppid))
+    cached = cache.get(ppid)
+    if cached is None:
+        cached = bool(psutil.pid_exists(ppid))
+        cache[ppid] = cached
+    return cached
+
+
+def _read_pid_snapshot(
+    pid: int,
+    proc: Optional[psutil.Process] = None,
+    pid_exists_cache: Optional[dict[int, bool]] = None,
+) -> Optional[_PidSnapshot]:
+    """Collect process metadata for *pid* using oneshot() batching.
+
+    Returns None if the process exited mid-scan.
+    """
+    if pid == 0:
+        return _PidSnapshot(
+            pid=0,
+            process_name="[unknown]",
+            normalized_name=None,
+            cmdline=None,
+            cwd=None,
+            project_root=None,
+            project_name=None,
+            framework=None,
+            is_docker=False,
+            uptime_seconds=0.0,
+            memory_bytes=0,
+            ppid=None,
+            status_label="healthy",
+            user=None,
+            create_time=None,
         )
 
-    name = _safe_proc_attr(proc, "name")
-    cmdline = _safe_proc_attr(proc, "cmdline")
-    cwd = _safe_proc_attr(proc, "cwd")
-    create_time = _safe_proc_attr(proc, "create_time")
-    memory_info = _safe_proc_attr(proc, "memory_info")
-    ppid = _safe_proc_attr(proc, "ppid")
-    proc_status = _safe_proc_attr(proc, "status")
-    username = _safe_proc_attr(proc, "username")
+    if proc is None:
+        try:
+            proc = psutil.Process(pid)
+        except psutil.ZombieProcess:
+            return _PidSnapshot(
+                pid=pid,
+                process_name=None,
+                normalized_name=None,
+                cmdline=None,
+                cwd=None,
+                project_root=None,
+                project_name=None,
+                framework=None,
+                is_docker=False,
+                uptime_seconds=0.0,
+                memory_bytes=0,
+                ppid=None,
+                status_label="zombie",
+                user=None,
+                create_time=None,
+            )
+        except psutil.NoSuchProcess:
+            return None
+        except psutil.AccessDenied:
+            return _PidSnapshot(
+                pid=pid,
+                process_name="[access denied]",
+                normalized_name=None,
+                cmdline=None,
+                cwd=None,
+                project_root=None,
+                project_name=None,
+                framework=None,
+                is_docker=False,
+                uptime_seconds=0.0,
+                memory_bytes=0,
+                ppid=None,
+                status_label="healthy",
+                user=None,
+                create_time=None,
+                access_denied=True,
+            )
+
+    saw_zombie = False
+    saw_denied = False
+    values: dict[str, Any] = {}
+
+    with proc.oneshot():
+        for attr in ("name", "cmdline", "cwd", "create_time", "memory_info", "ppid", "status", "username"):
+            val, state = _read_proc_attr(proc, attr)
+            if state == "gone":
+                return None
+            if state == "zombie":
+                saw_zombie = True
+            elif state == "denied":
+                saw_denied = True
+            values[attr] = val
+
+    name: Optional[str] = values["name"]
+    if name is None and saw_denied:
+        name = "[access denied]"
+    cmdline: Optional[list[str]] = values["cmdline"]
+    cwd: Optional[str] = values["cwd"]
+    create_time: Optional[float] = values["create_time"]
+    memory_info = values["memory_info"]
+    ppid: Optional[int] = values["ppid"]
+    proc_status = values["status"]
+    username: Optional[str] = values["username"]
 
     memory_bytes = memory_info.rss if memory_info else 0
-    uptime = max(0.0, time.time() - create_time) if create_time else 0
+    uptime = max(0.0, time.time() - create_time) if create_time else 0.0
 
     project_root = find_project_root(cwd)
     project_name = project_name_from_root(project_root)
-    framework = detect_framework(cmdline, name, project_root, port=port)
+    docker_proc = is_docker_process(name)
+    framework = None if docker_proc else detect_framework(cmdline, name, project_root, port=None)
 
-    # Status classification
     status_label = "healthy"
-    if proc_status and proc_status == psutil.STATUS_ZOMBIE:
+    if saw_zombie or (proc_status and proc_status == psutil.STATUS_ZOMBIE):
         status_label = "zombie"
-    elif ppid is not None and sys.platform != "win32":
+    elif ppid is not None and sys.platform != "win32" and not docker_proc:
         if ppid == 1:
             status_label = "orphaned"
         elif ppid == 0:
             pass  # kernel process
-        elif not psutil.pid_exists(ppid):
+        elif not _pid_exists_cached(ppid, pid_exists_cache):
             status_label = "orphaned"
 
-    norm_name = normalize_process_name(name) if name else None
+    norm_name = normalize_process_name(name) if name and name not in ("[unknown]", "[access denied]") else None
 
-    return ProcessInfo(
-        port=port, pid=pid, process_name=name,
+    return _PidSnapshot(
+        pid=pid,
+        process_name=name,
         normalized_name=norm_name,
-        cmdline=cmdline, cwd=cwd,
-        project_name=project_name, project_root=project_root,
+        cmdline=cmdline,
+        cwd=cwd,
+        project_root=project_root,
+        project_name=project_name,
         framework=framework,
-        bind_address=bind_ip, bind_scope=bind_label(bind_ip),
-        uptime_seconds=uptime, memory_bytes=memory_bytes,
-        ppid=ppid, status_label=status_label,
-        user=username, create_time=create_time,
+        is_docker=docker_proc,
+        uptime_seconds=uptime,
+        memory_bytes=memory_bytes,
+        ppid=ppid,
+        status_label=status_label,
+        user=username,
+        create_time=create_time,
+        access_denied=saw_denied and name == "[access denied]",
     )
+
+
+def _snapshot_to_process_info(snapshot: _PidSnapshot, port: int, bind_ip: str) -> ProcessInfo:
+    framework = (
+        detect_framework(snapshot.cmdline, snapshot.process_name, snapshot.project_root, port=port)
+        if snapshot.is_docker
+        else snapshot.framework
+    )
+    return ProcessInfo(
+        port=port,
+        pid=snapshot.pid,
+        process_name=snapshot.process_name,
+        normalized_name=snapshot.normalized_name,
+        cmdline=snapshot.cmdline,
+        cwd=snapshot.cwd,
+        project_name=snapshot.project_name,
+        project_root=snapshot.project_root,
+        framework=framework,
+        bind_address=bind_ip,
+        bind_scope=bind_label(bind_ip),
+        uptime_seconds=snapshot.uptime_seconds,
+        memory_bytes=snapshot.memory_bytes,
+        ppid=snapshot.ppid,
+        status_label=snapshot.status_label,
+        user=snapshot.user,
+        create_time=snapshot.create_time,
+    )
+
+
+def get_process_info(pid: int, port: int, bind_ip: str) -> Optional[ProcessInfo]:
+    """Build a ProcessInfo for a given PID and port."""
+    snapshot = _read_pid_snapshot(pid)
+    if snapshot is None:
+        return None
+    return _snapshot_to_process_info(snapshot, port, bind_ip)
+
+
+_DEFAULT_GET_PROCESS_INFO = get_process_info
 
 
 class ScanAccessDenied(Exception):
@@ -133,41 +299,153 @@ class ScanResult:
     pids_missing: bool = False
 
 
-def scan_ports(show_all: bool = False) -> ScanResult:
-    """Scan all listening TCP ports and return enriched process info.
+def _proc_net_connections(proc: psutil.Process, kind: str = "tcp") -> list[Any]:
+    """Call proc.net_connections (psutil >= 6) or proc.connections (psutil 5.9)."""
+    fn = getattr(proc, "net_connections", None) or proc.connections
+    return list(fn(kind=kind))
 
-    Raises ScanAccessDenied if the OS blocks connection enumeration entirely.
+
+def _extract_laddr(conn: Any) -> Optional[tuple[str, int]]:
+    laddr = getattr(conn, "laddr", None)
+    if not laddr:
+        return None
+    if hasattr(laddr, "ip") and hasattr(laddr, "port"):
+        ip, port = laddr.ip, laddr.port
+    elif isinstance(laddr, tuple) and len(laddr) >= 2:
+        ip, port = laddr[0], laddr[1]
+    else:
+        return None
+    if not isinstance(port, int) or not (1 <= port <= 65535):
+        return None
+    return (str(ip), port)
+
+
+def _is_tcp_listening(conn: Any) -> bool:
+    if getattr(conn, "status", None) != psutil.CONN_LISTEN:
+        return False
+    sock_type = getattr(conn, "type", socket.SOCK_STREAM)
+    return sock_type == socket.SOCK_STREAM
+
+
+def _port_matches(
+    port: int,
+    ports: Optional[set[int]],
+    port_range: Optional[tuple[int, int]],
+) -> bool:
+    if ports is not None and port not in ports:
+        return False
+    if port_range is not None and not (port_range[0] <= port <= port_range[1]):
+        return False
+    return True
+
+
+def _collect_listening_sockets(
+    ports: Optional[set[int]] = None,
+    port_range: Optional[tuple[int, int]] = None,
+) -> tuple[list[tuple[int, int, str, Optional[psutil.Process]]], bool]:
+    """Collect listening TCP sockets as (port, pid, bind_ip, optional_proc).
+
+    Falls back to per-process enumeration when system-wide net_connections raises
+    AccessDenied (e.g. macOS without sudo), setting pids_missing=True whenever any
+    processes could not be inspected.
     """
+    pids_missing = False
+    entries: list[tuple[int, int, str, Optional[psutil.Process]]] = []
+
     try:
         connections = psutil.net_connections(kind="tcp")
     except psutil.AccessDenied:
-        raise ScanAccessDenied()
+        inspected = 0
+        denied = 0
+        try:
+            proc_iter = psutil.process_iter()
+            for proc in proc_iter:
+                try:
+                    proc_conns = _proc_net_connections(proc, kind="tcp")
+                except psutil.AccessDenied:
+                    denied += 1
+                    continue
+                except (psutil.ZombieProcess, psutil.NoSuchProcess, OSError):
+                    continue
+                inspected += 1
+                pid = proc.pid
+                for conn in proc_conns:
+                    if not _is_tcp_listening(conn):
+                        continue
+                    extracted = _extract_laddr(conn)
+                    if extracted is None:
+                        continue
+                    bind_ip, port = extracted
+                    if not _port_matches(port, ports, port_range):
+                        continue
+                    entries.append((port, pid, bind_ip, proc))
+        except (psutil.AccessDenied, PermissionError):
+            raise ScanAccessDenied()
 
-    listening = [c for c in connections if c.status == "LISTEN"]
+        if inspected == 0 and denied > 0:
+            raise ScanAccessDenied()
+        if denied > 0:
+            pids_missing = True
+        return entries, pids_missing
 
-    seen: set[tuple[int, int, str]] = set()
-    results: list[ProcessInfo] = []
-    pids_missing = False
-
-    for conn in listening:
-        if not conn.laddr:
+    for conn in connections:
+        if not _is_tcp_listening(conn):
             continue
-        port = conn.laddr.port
+        extracted = _extract_laddr(conn)
+        if extracted is None:
+            continue
+        bind_ip, port = extracted
+        if not _port_matches(port, ports, port_range):
+            continue
         pid = conn.pid
-        bind_ip = conn.laddr.ip
-
         if pid is None:
             pids_missing = True
             pid = 0
+        entries.append((port, pid, bind_ip, None))
 
+    return entries, pids_missing
+
+
+def scan_ports(
+    show_all: bool = False,
+    ports: Optional[set[int]] = None,
+    port_range: Optional[tuple[int, int]] = None,
+) -> ScanResult:
+    """Scan listening TCP ports and return enriched process info.
+
+    Optionally restrict enrichment to specific *ports* or an inclusive *port_range*.
+    Raises ScanAccessDenied if the OS blocks connection enumeration entirely.
+    """
+    entries, pids_missing = _collect_listening_sockets(ports=ports, port_range=port_range)
+
+    seen: set[tuple[int, int, str]] = set()
+    results: list[ProcessInfo] = []
+    use_cached_path = get_process_info is _DEFAULT_GET_PROCESS_INFO
+    snapshot_cache: dict[int, Optional[_PidSnapshot]] = {}
+    pid_exists_cache: dict[int, bool] = {}
+
+    for port, pid, bind_ip, proc in entries:
         key = (port, pid, bind_ip)
         if key in seen:
             continue
         seen.add(key)
 
-        info = get_process_info(pid, port, bind_ip)
-        if info is None:
-            continue
+        if use_cached_path:
+            if pid not in snapshot_cache:
+                snapshot_cache[pid] = _read_pid_snapshot(
+                    pid, proc=proc, pid_exists_cache=pid_exists_cache,
+                )
+            snapshot = snapshot_cache[pid]
+            if snapshot is None:
+                continue
+            if snapshot.access_denied:
+                pids_missing = True
+            info = _snapshot_to_process_info(snapshot, port, bind_ip)
+        else:
+            info_opt = get_process_info(pid, port, bind_ip)
+            if info_opt is None:
+                continue
+            info = info_opt
 
         if show_all or is_dev_process(info):
             results.append(info)
@@ -182,7 +460,10 @@ def get_git_branch(cwd: Optional[str]) -> Optional[str]:
     try:
         result = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True, text=True, timeout=3,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3,
         )
         if result.returncode == 0:
             branch = result.stdout.strip()
@@ -207,9 +488,9 @@ def get_process_tree(pid: int, max_depth: int = 8) -> list[tuple[int, str]]:
             proc = psutil.Process(current_pid)
             tree.append((current_pid, proc.name()))
             parent_pid = proc.ppid()
-            if parent_pid is None or parent_pid <= 0 or parent_pid == current_pid:
+            if not isinstance(parent_pid, int) or parent_pid <= 0 or parent_pid == current_pid:
                 break
             current_pid = parent_pid
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
             break
     return tree

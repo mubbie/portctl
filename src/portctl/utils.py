@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import os
 import shlex
 import subprocess
 import sys
@@ -9,8 +11,8 @@ from typing import Optional
 
 
 def normalize_process_name(name: str) -> str:
-    """Lowercase and strip .exe suffix for cross-platform comparison."""
-    name = name.lower()
+    """Lowercase, trim, and strip .exe suffix for cross-platform comparison."""
+    name = name.strip().lower()
     if name.endswith(".exe"):
         name = name[:-4]
     return name
@@ -18,7 +20,7 @@ def normalize_process_name(name: str) -> str:
 
 def format_uptime(seconds: float) -> str:
     """Format seconds into a human-readable uptime string."""
-    if seconds <= 0:
+    if not math.isfinite(seconds) or seconds <= 0:
         return "-"
     seconds = int(seconds)
     if seconds < 60:
@@ -68,23 +70,55 @@ def format_command(cmdline: Optional[list[str]]) -> Optional[str]:
 
 def copy_to_clipboard(text: str) -> bool:
     """Copy text to system clipboard. Returns True on success."""
+    data = text.encode("utf-8")
     try:
         if sys.platform == "darwin":
-            subprocess.run(["pbcopy"], input=text.encode(), timeout=5, check=True)
-        elif sys.platform == "win32":
-            subprocess.run(["clip"], input=text.encode(), timeout=5, check=True)
+            subprocess.run(
+                ["pbcopy"],
+                input=data,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=True,
+            )
+            return True
+        if sys.platform == "win32":
+            subprocess.run(
+                ["clip"],
+                input=data,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=True,
+            )
+            return True
+
+        if os.environ.get("WAYLAND_DISPLAY"):
+            cmds = (
+                ["wl-copy"],
+                ["xclip", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--input"],
+            )
         else:
-            for cmd in (
+            cmds = (
                 ["xclip", "-selection", "clipboard"],
                 ["xsel", "--clipboard", "--input"],
                 ["wl-copy"],
-            ):
-                try:
-                    subprocess.run(cmd, input=text.encode(), timeout=5, check=True)
-                    return True
-                except FileNotFoundError:
-                    continue
-            return False
-        return True
+            )
+
+        for cmd in cmds:
+            try:
+                subprocess.run(
+                    cmd,
+                    input=data,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=True,
+                )
+                return True
+            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+                continue
+        return False
     except (FileNotFoundError, subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
         return False
