@@ -503,6 +503,35 @@ def _status_exit_code(statuses: list[str], *, not_found_is_error: bool = True) -
     return EXIT_OK
 
 
+def _order_kill_targets(infos: list[ProcessInfo]) -> list[ProcessInfo]:
+    """Order targets so parents/ancestors are signalled before their children.
+
+    Prevents pre-forking masters (Gunicorn, nginx, uWSGI, Puma) from respawning
+    workers or leaving unreaped zombies when a worker is signalled first.
+    """
+    if len(infos) <= 1:
+        return infos
+
+    ppid_by_pid: dict[int, Optional[int]] = {}
+    for info in infos:
+        if info.pid > 0 and info.pid not in ppid_by_pid:
+            ppid_by_pid[info.pid] = info.ppid
+
+    def _ancestor_depth(info: ProcessInfo) -> int:
+        if info.pid <= 0:
+            return 0
+        depth = 0
+        seen: set[int] = {info.pid}
+        cur = info.ppid
+        while cur is not None and cur in ppid_by_pid and cur not in seen:
+            seen.add(cur)
+            depth += 1
+            cur = ppid_by_pid[cur]
+        return depth
+
+    return sorted(infos, key=_ancestor_depth)
+
+
 def _kill_all_on_port(
     infos: list[ProcessInfo],
     *,
@@ -519,7 +548,7 @@ def _kill_all_on_port(
     statuses: list[str] = []
     seen_pids = handled_pids if handled_pids is not None else set()
 
-    for info in infos:
+    for info in _order_kill_targets(infos):
         if info.pid > 0:
             if info.pid in seen_pids:
                 continue

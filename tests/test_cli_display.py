@@ -708,20 +708,22 @@ def test_linux_pid0_unknown_owner_exits_4_and_stops_free(monkeypatch: pytest.Mon
 
 
 def test_shared_socket_parent_child_kill_exits_0_when_child_already_gone() -> None:
-    parent = ProcessInfo(port=8000, pid=71406, process_name="python", create_time=1000.0)
-    child = ProcessInfo(port=8000, pid=71416, process_name="python", create_time=1000.1)
+    parent = ProcessInfo(port=8000, pid=71406, ppid=100, process_name="python", create_time=1000.0)
+    child = ProcessInfo(port=8000, pid=71416, ppid=71406, process_name="python", create_time=1000.1)
+    # Even if scan returns child before parent (e.g. wrapped PIDs), parent must be signalled first
     with (
-        patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[parent, child])),
+        patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[child, parent])),
         patch(
             "portctl.cli.kill_process",
             side_effect=[
                 ("killed", "Killed python (PID 71406) on port 8000"),
                 ("already_gone", "python (PID 71416) on port 8000 - already exited"),
             ],
-        ),
+        ) as mock_kill,
     ):
         res = runner.invoke(app, ["kill", "8000"])
         assert res.exit_code == EXIT_OK
+        assert [c.args[0].pid for c in mock_kill.call_args_list] == [71406, 71416]
         assert "Killed python (PID 71406)" in res.output
         assert "already exited" in res.output
 

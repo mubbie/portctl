@@ -6,7 +6,9 @@ import errno
 import math
 import os
 import socket
+import struct
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -23,7 +25,10 @@ from portctl.killer import (
 from portctl.scanner import (
     ProcessInfo,
     ScanAccessDenied,
+    _collect_linux_proc_sockets,
+    _decode_linux_proc_addr,
     _is_linux_systemd_service,
+    _parse_linux_proc_net_tcp,
     _parse_macos_netstat_output,
     bind_label,
     get_process_info,
@@ -483,6 +488,114 @@ def test_macos_partial_scan_supplements_with_netstat(monkeypatch: pytest.MonkeyP
         assert res.sockets_incomplete is False
         assert res.pids_missing is True
         assert [(p.port, p.pid) for p in res.processes] == [(8021, 1)]
+
+
+def _encode_linux_proc_ip(ip: str, family: int) -> str:
+    packed = socket.inet_pton(family, ip)
+    if family == socket.AF_INET:
+        host_order = struct.pack("=I", *struct.unpack(">I", packed))
+    else:
+        host_order = struct.pack("=4I", *struct.unpack(">4I", packed))
+    return host_order.hex().upper()
+
+
+def test_linux_proc_net_tcp_parser_and_multi_pid_shared_socket(tmp_path: Path) -> None:
+    lo_v4 = _encode_linux_proc_ip("127.0.0.1", socket.AF_INET)
+    any_v4 = _encode_linux_proc_ip("0.0.0.0", socket.AF_INET)
+    lo_v6 = _encode_linux_proc_ip("::1", socket.AF_INET6)
+    mapped_v6 = _encode_linux_proc_ip("::ffff:127.0.0.1", socket.AF_INET6)
+
+    assert _decode_linux_proc_addr(f"{lo_v4}:1F40", socket.AF_INET) == ("127.0.0.1", 8000)
+    assert _decode_linux_proc_addr(f"{lo_v6}:0BB8", socket.AF_INET6) == ("::1", 3000)
+    assert _decode_linux_proc_addr(f"{mapped_v6}:0BB8", socket.AF_INET6) == ("::ffff:127.0.0.1", 3000)
+    assert _decode_linux_proc_addr("bad", socket.AF_INET) is None
+    assert _decode_linux_proc_addr(f"{lo_v4}:0000", socket.AF_INET) is None
+
+    tcp_text = "\n".join([
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+        f"   0: {lo_v4}:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 11111 1 0",
+        f"   1: {any_v4}:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0 0 22222 1 0",
+        f"   2: {lo_v4}:9C40 {lo_v4}:1F40 01 00000000:00000000 00:00000000 00000000  1000 0 33333 1 0",
+    ])
+    tcp6_text = "\n".join([
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+        (
+            f"   0: {lo_v6}:0BB8 {'0' * 32}:0000 0A "
+            "00000000:00000000 00:00000000 00000000 1000 0 44444 1 0"
+        ),
+    ])
+
+    parsed_v4 = _parse_linux_proc_net_tcp(tcp_text, socket.AF_INET)
+    assert parsed_v4 == [(8000, "127.0.0.1", "11111"), (22, "0.0.0.0", "22222")]
+    assert _parse_linux_proc_net_tcp(tcp_text, socket.AF_INET, ports={8000}) == [(8000, "127.0.0.1", "11111")]
+
+    # Build a synthetic procfs where parent (1000) and forked child (1001) share inode 11111,
+    # pid 2000 holds IPv6 inode 44444, and root inode 22222 has no readable fd entry.
+    net_dir = tmp_path / "net"
+    net_dir.mkdir()
+    (net_dir / "tcp").write_text(tcp_text, encoding="utf-8")
+    (net_dir / "tcp6").write_text(tcp6_text, encoding="utf-8")
+    for pid_dir in ("1000", "1001", "2000", "1"):
+        (tmp_path / pid_dir / "fd").mkdir(parents=True)
+
+    fake_fds: dict[str, list[SimpleNamespace]] = {
+        os.path.join(str(tmp_path), "1000", "fd"): [
+            SimpleNamespace(path="/fake/1000/fd/3"),
+            SimpleNamespace(path="/fake/1000/fd/4"),
+        ],
+        os.path.join(str(tmp_path), "1001", "fd"): [SimpleNamespace(path="/fake/1001/fd/3")],
+        os.path.join(str(tmp_path), "2000", "fd"): [SimpleNamespace(path="/fake/2000/fd/5")],
+    }
+    fake_links: dict[str, str] = {
+        "/fake/1000/fd/3": "socket:[11111]",
+        "/fake/1000/fd/4": "socket:[11111]",  # duplicate fd in same PID deduplicated
+        "/fake/1001/fd/3": "socket:[11111]",
+        "/fake/2000/fd/5": "socket:[44444]",
+    }
+
+    class _FakeScanDir:
+        def __init__(self, items: list[SimpleNamespace]) -> None:
+            self._items = items
+
+        def __enter__(self) -> list[SimpleNamespace]:
+            return self._items
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_scandir(path: str) -> _FakeScanDir:
+        if path == os.path.join(str(tmp_path), "1", "fd"):
+            raise PermissionError("root fd denied")
+        return _FakeScanDir(fake_fds.get(path, []))
+
+    with (
+        patch("portctl.scanner.os.scandir", side_effect=_fake_scandir),
+        patch("portctl.scanner.os.readlink", side_effect=lambda p: fake_links[p]),
+    ):
+        res_all = _collect_linux_proc_sockets(procfs=str(tmp_path))
+        assert res_all is not None
+        entries, pids_missing, sockets_incomplete = res_all
+        assert pids_missing is True
+        assert sockets_incomplete is False
+        assert [(p, pid, ip) for p, pid, ip, _ in entries] == [
+            (8000, 1000, "127.0.0.1"),
+            (8000, 1001, "127.0.0.1"),
+            (22, 0, "0.0.0.0"),
+            (3000, 2000, "::1"),
+        ]
+
+        # Targeted scan for port 8000 returns both parent and child with pids_missing=False
+        res_8000 = _collect_linux_proc_sockets(ports={8000}, procfs=str(tmp_path))
+        assert res_8000 is not None
+        entries_8000, missing_8000, _ = res_8000
+        assert missing_8000 is False
+        assert [(p, pid, ip) for p, pid, ip, _ in entries_8000] == [
+            (8000, 1000, "127.0.0.1"),
+            (8000, 1001, "127.0.0.1"),
+        ]
+
+    # Missing /proc/net/tcp cleanly returns None to allow psutil fallback
+    assert _collect_linux_proc_sockets(procfs=str(tmp_path / "missing")) is None
 
 
 def test_probe_port_in_use_posix_and_windows_semantics(monkeypatch: pytest.MonkeyPatch) -> None:

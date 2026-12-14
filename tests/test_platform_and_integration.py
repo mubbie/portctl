@@ -381,13 +381,19 @@ def test_real_shared_socket_parent_and_child_kill_exits_0() -> None:
     try:
         assert parent.stdout is not None
         line = parent.stdout.readline().strip()
-        port_str, _parent_pid_str, child_pid_str = line.split()
+        port_str, parent_pid_str, child_pid_str = line.split()
         port = int(port_str)
+        parent_pid = int(parent_pid_str)
         child_pid = int(child_pid_str)
+
+        scanned = scan_ports(show_all=True, ports={port})
+        scanned_pids = {p.pid for p in scanned.processes}
+        assert {parent_pid, child_pid}.issubset(scanned_pids)
 
         res = CliRunner().invoke(app, ["kill", str(port)])
         assert res.exit_code == EXIT_OK, res.output
         assert parent.wait(timeout=3) is not None
+        assert not probe_port_in_use(port)
     finally:
         if parent.poll() is None:
             parent.kill()

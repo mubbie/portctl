@@ -6,6 +6,7 @@ import errno
 import ipaddress
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -435,6 +436,7 @@ def get_process_info(pid: int, port: int, bind_ip: str) -> Optional[ProcessInfo]
 
 
 _DEFAULT_GET_PROCESS_INFO = get_process_info
+_DEFAULT_NET_CONNECTIONS = psutil.net_connections
 
 
 class ScanAccessDenied(Exception):
@@ -695,16 +697,167 @@ def probe_port_in_use(port: int) -> bool:
     return False
 
 
+def _decode_linux_proc_addr(raw_addr: str, family: int) -> Optional[tuple[str, int]]:
+    """Decode a Linux /proc/net/tcp{,6} hex 'IP:PORT' address into (ip_str, port)."""
+    if ":" not in raw_addr:
+        return None
+    ip_hex, port_hex = raw_addr.split(":", 1)
+    try:
+        port = int(port_hex, 16)
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+
+    try:
+        if family == socket.AF_INET:
+            if len(ip_hex) != 8:
+                return None
+            raw = bytes.fromhex(ip_hex)
+            ip = socket.inet_ntop(socket.AF_INET, struct.pack(">I", *struct.unpack("=I", raw)))
+        elif family == socket.AF_INET6:
+            if len(ip_hex) != 32:
+                return None
+            raw = bytes.fromhex(ip_hex)
+            ip = socket.inet_ntop(socket.AF_INET6, struct.pack(">4I", *struct.unpack("=4I", raw)))
+        else:
+            return None
+    except (ValueError, OSError, struct.error):
+        return None
+    return (ip, port)
+
+
+def _parse_linux_proc_net_tcp(
+    content: str,
+    family: int,
+    ports: Optional[set[int]] = None,
+    port_range: Optional[tuple[int, int]] = None,
+) -> list[tuple[int, str, str]]:
+    """Parse listening TCP sockets from Linux /proc/net/tcp or /proc/net/tcp6 text.
+
+    Returns a list of (port, bind_ip, inode) tuples for TCP_LISTEN (state 0A) rows.
+    """
+    sockets: list[tuple[int, str, str]] = []
+    lines = content.splitlines()
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) < 10:
+            continue
+        if fields[3].upper() != "0A":  # TCP_LISTEN
+            continue
+        decoded = _decode_linux_proc_addr(fields[1], family)
+        if decoded is None:
+            continue
+        bind_ip, port = decoded
+        if not _port_matches(port, ports, port_range):
+            continue
+        sockets.append((port, bind_ip, fields[9]))
+    return sockets
+
+
+def _collect_linux_proc_sockets(
+    ports: Optional[set[int]] = None,
+    port_range: Optional[tuple[int, int]] = None,
+    procfs: Optional[str] = None,
+) -> Optional[tuple[list[tuple[int, int, str, Optional[psutil.Process]]], bool, bool]]:
+    """Collect listening TCP sockets directly from Linux /proc so shared sockets report all PIDs.
+
+    psutil.net_connections() on Linux maps each socket inode to only a single PID,
+    dropping parent or sibling processes sharing a listening socket (e.g. pre-forking
+    servers like Gunicorn, nginx, uWSGI, and Puma). Reading /proc/net/tcp{,6} and
+    /proc/<pid>/fd preserves every PID holding a shared listening socket inode.
+
+    Returns None if /proc is unavailable so callers can fall back to psutil.
+    """
+    raw_root = procfs if procfs is not None else getattr(psutil, "PROCFS_PATH", "/proc")
+    root = str(raw_root) if raw_root else "/proc"
+    tcp_path = os.path.join(root, "net", "tcp")
+    tcp6_path = os.path.join(root, "net", "tcp6")
+
+    try:
+        with open(tcp_path, encoding="utf-8", errors="replace") as f:
+            tcp_text = f.read()
+    except OSError:
+        return None
+
+    listening = _parse_linux_proc_net_tcp(
+        tcp_text, socket.AF_INET, ports=ports, port_range=port_range,
+    )
+
+    try:
+        with open(tcp6_path, encoding="utf-8", errors="replace") as f:
+            tcp6_text = f.read()
+    except OSError:
+        tcp6_text = ""
+    if tcp6_text:
+        listening.extend(
+            _parse_linux_proc_net_tcp(
+                tcp6_text, socket.AF_INET6, ports=ports, port_range=port_range,
+            )
+        )
+
+    if not listening:
+        return [], False, False
+
+    wanted_inodes = {inode for _, _, inode in listening if inode and inode != "0"}
+    inode_to_pids: dict[str, set[int]] = {}
+
+    if wanted_inodes:
+        try:
+            proc_entries = os.listdir(root)
+        except OSError:
+            return None
+
+        for entry in proc_entries:
+            if not (entry.isascii() and entry.isdigit()):
+                continue
+            pid = int(entry)
+            fd_dir = os.path.join(root, entry, "fd")
+            try:
+                with os.scandir(fd_dir) as fd_iter:
+                    for fd_entry in fd_iter:
+                        try:
+                            target = os.readlink(fd_entry.path)
+                        except OSError:
+                            continue
+                        if target.startswith("socket:[") and target.endswith("]"):
+                            inode = target[8:-1]
+                            if inode in wanted_inodes:
+                                inode_to_pids.setdefault(inode, set()).add(pid)
+            except OSError:
+                continue
+
+    entries: list[tuple[int, int, str, Optional[psutil.Process]]] = []
+    pids_missing = False
+    for port, bind_ip, inode in listening:
+        owner_pids = inode_to_pids.get(inode)
+        if owner_pids:
+            for pid in sorted(owner_pids):
+                entries.append((port, pid, bind_ip, None))
+        else:
+            pids_missing = True
+            entries.append((port, 0, bind_ip, None))
+
+    return entries, pids_missing, False
+
+
 def _collect_listening_sockets(
     ports: Optional[set[int]] = None,
     port_range: Optional[tuple[int, int]] = None,
 ) -> tuple[list[tuple[int, int, str, Optional[psutil.Process]]], bool, bool]:
     """Collect listening TCP sockets as (port, pid, bind_ip, optional_proc).
 
+    On Linux, prefers direct /proc scanning when psutil.net_connections is not
+    patched so all PIDs sharing a forked listening socket are reported.
     Falls back to per-process enumeration (and macOS netstat supplementation) when
     system-wide net_connections raises AccessDenied. Returns:
     (entries, pids_missing, sockets_incomplete).
     """
+    if sys.platform.startswith("linux") and psutil.net_connections is _DEFAULT_NET_CONNECTIONS:
+        linux_result = _collect_linux_proc_sockets(ports=ports, port_range=port_range)
+        if linux_result is not None:
+            return linux_result
+
     pids_missing = False
     sockets_incomplete = False
     entries: list[tuple[int, int, str, Optional[psutil.Process]]] = []
