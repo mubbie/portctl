@@ -145,7 +145,7 @@ def test_framework_detection_edge_cases_and_malformed_configs(tmp_path: Path) ->
     _detect_from_project.cache_clear()
     assert detect_framework(["python", "app.py"], "python", bad_utf8_proj) in ("Flask", "Python")
 
-    # Commented-out framework in pyproject.toml should not misclassify
+    # Commented-out framework or description text in pyproject.toml should not misclassify (3.10 & 3.11+)
     comment_proj = tmp_path / "comment-only"
     comment_proj.mkdir()
     (comment_proj / "pyproject.toml").write_text(
@@ -154,6 +154,19 @@ def test_framework_detection_edge_cases_and_malformed_configs(tmp_path: Path) ->
     )
     _detect_from_project.cache_clear()
     assert detect_framework(["python", "app.py"], "python", comment_proj) == "Python"
+    with patch("portctl.frameworks.tomllib", None):
+        _detect_from_project.cache_clear()
+        assert detect_framework(["python", "app.py"], "python", comment_proj) == "Python"
+
+    poetry_proj = tmp_path / "poetry-app"
+    poetry_proj.mkdir()
+    (poetry_proj / "pyproject.toml").write_text(
+        '[tool.poetry.dependencies]\npython = "^3.10"\nfastapi = "^0.115"\n',
+        encoding="utf-8",
+    )
+    with patch("portctl.frameworks.tomllib", None):
+        _detect_from_project.cache_clear()
+        assert detect_framework(["python", "app.py"], "python", poetry_proj) == "FastAPI"
 
     # Non-finite uptime returns "-"
     assert format_uptime(float("nan")) == "-"

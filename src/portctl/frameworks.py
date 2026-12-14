@@ -288,6 +288,35 @@ def _extract_pyproject_dep_strings(data: dict[str, Any]) -> list[str]:
     return deps
 
 
+def _extract_pyproject_dep_text_fallback(content: str) -> str:
+    """Best-effort dependency section extractor for Python 3.10 (no tomllib) or malformed TOML."""
+    lines: list[str] = []
+    in_dep_array = False
+    in_dep_table = False
+    for raw_line in content.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_dep_array = False
+            lower = line.lower()
+            in_dep_table = "dependencies" in lower or "dependency-groups" in lower
+            continue
+        if in_dep_table:
+            lines.append(line)
+            continue
+        if in_dep_array:
+            lines.append(line)
+            if "]" in line:
+                in_dep_array = False
+            continue
+        if re.match(r"^[a-zA-Z0-9_.-]*dependencies\s*=", line, re.IGNORECASE):
+            lines.append(line)
+            if "[" in line and "]" not in line:
+                in_dep_array = True
+    return "\n".join(lines)
+
+
 @lru_cache(maxsize=128)
 def _detect_from_project(project_root_str: str) -> Optional[str]:
     """Detect framework from project files. Cached by project root path."""
@@ -347,12 +376,10 @@ def _detect_from_project(project_root_str: str) -> Optional[str]:
                     if pattern.search(dep_blob):
                         return framework
             else:
-                # Fallback for Python 3.10 or malformed TOML: strip comment lines
-                uncommented = "\n".join(
-                    line.split("#", 1)[0] for line in content.splitlines()
-                )
+                # Fallback for Python 3.10 or malformed TOML: inspect dependency lines/tables only
+                dep_text = _extract_pyproject_dep_text_fallback(content)
                 for pattern, framework in PYPROJECT_FRAMEWORKS:
-                    if pattern.search(uncommented):
+                    if pattern.search(dep_text):
                         return framework
 
     return None
