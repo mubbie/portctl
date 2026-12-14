@@ -57,9 +57,17 @@ EXIT_NOT_FOUND = 3
 EXIT_PERMISSION_DENIED = 4
 EXIT_REFUSED = 5
 
+_HELP_EPILOG = (
+    "Exit codes: 0 ok, 1 error, 2 usage, 3 not found, "
+    "4 permission denied / uninspectable port, 5 refused or cancelled. "
+    "Non-interactive kills of container proxies or other users' processes, and non-interactive `clean`, "
+    "refuse with exit code 5 unless --yes is passed."
+)
+
 app = typer.Typer(
     name="portctl",
     help="Manage your ports.",
+    epilog=_HELP_EPILOG,
     add_completion=False,
     no_args_is_help=False,
 )
@@ -560,7 +568,7 @@ def _kill_all_on_port(
     return statuses
 
 
-@app.command()
+@app.command(epilog=_HELP_EPILOG)
 def kill(
     ports: list[int] = typer.Argument(..., help="Port number(s) to kill"),
     force: bool = typer.Option(False, "--force", help="Force kill immediately (SIGKILL)"),
@@ -616,7 +624,7 @@ def kill(
         raise typer.Exit(code)
 
 
-@app.command()
+@app.command(epilog=_HELP_EPILOG)
 def free(
     ports: list[int] = typer.Argument(..., help="Port(s) to free"),
     force: bool = typer.Option(False, "--force", help="Force kill immediately (SIGKILL)"),
@@ -786,7 +794,7 @@ def copy_url(
         raise typer.Exit(EXIT_ERROR)
 
 
-@app.command()
+@app.command(epilog=_HELP_EPILOG)
 def clean(
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without killing"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Confirm killing targets without prompting"),

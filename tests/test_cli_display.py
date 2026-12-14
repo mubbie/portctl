@@ -724,3 +724,12 @@ def test_shared_socket_parent_child_kill_exits_0_when_child_already_gone() -> No
         assert res.exit_code == EXIT_OK
         assert "Killed python (PID 71406)" in res.output
         assert "already exited" in res.output
+
+
+def test_help_epilog_documents_exit_codes_and_non_interactive_refusal() -> None:
+    for args in (["--help"], ["kill", "--help"], ["free", "--help"], ["clean", "--help"]):
+        res = runner.invoke(app, args)
+        assert res.exit_code == EXIT_OK
+        assert "Exit codes:" in res.output
+        assert "--yes" in res.output
+        assert "5" in res.output
