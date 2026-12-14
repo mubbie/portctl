@@ -741,3 +741,45 @@ def test_help_epilog_documents_exit_codes_and_non_interactive_refusal() -> None:
             assert "Exit codes:" in plain
             assert "--yes" in plain
             assert "exit code 5" in plain
+
+
+def test_pid0_owner_check_and_range_exit_4(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    # Linux /proc shows a root-owned listener without its PID: the check and range
+    # views must report it as uninspectable (exit 4), not as a healthy "PID 0" process.
+    unknown = ProcessInfo(port=22, pid=0, process_name="[unknown]", bind_address="0.0.0.0", bind_scope="public")
+    with patch("portctl.cli.scan_ports", return_value=ScanResult(processes=[unknown], pids_missing=True)):
+        monkeypatch.setattr(sys, "argv", ["portctl", "22"])
+        with pytest.raises(SystemExit) as exc:
+            _cli_entry()
+        assert exc.value.code == EXIT_PERMISSION_DENIED
+        out = capsys.readouterr().out
+        assert "cannot inspect" in out
+        assert "PID 0" not in out
+        assert "portctl kill 22" not in out
+
+        monkeypatch.setattr(sys, "argv", ["portctl", "20-23"])
+        with pytest.raises(SystemExit) as range_exc:
+            _cli_entry()
+        assert range_exc.value.code == EXIT_PERMISSION_DENIED
+        range_out = capsys.readouterr().out
+        assert ":22 in use by a process portctl cannot inspect" in range_out
+        assert "PID 0" not in range_out
+        assert ":21 free" in range_out
+
+
+def test_large_range_is_probed_not_left_unverified(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    incomplete = ScanResult(processes=[], pids_missing=True, sockets_incomplete=True)
+    with (
+        patch("portctl.cli.scan_ports", return_value=incomplete),
+        patch("portctl.cli.probe_port_in_use", side_effect=lambda port: port == 8021),
+    ):
+        monkeypatch.setattr(sys, "argv", ["portctl", "3000-9000"])
+        with pytest.raises(SystemExit) as exc:
+            _cli_entry()
+        assert exc.value.code == EXIT_PERMISSION_DENIED
+        out = capsys.readouterr().out
+        assert "unverified" not in out
+        assert ":3000 free" in out
+        assert ":8021 in use by a process portctl cannot inspect" in out

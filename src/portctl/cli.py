@@ -150,7 +150,13 @@ def _parse_port_target(s: str) -> tuple[str, int, int] | None:
     return None
 
 
-_MAX_RANGE_PROBE_PORTS = 4096
+# Probing a port takes ~50 us, so even the full 1-65535 range verifies in a few seconds.
+_MAX_RANGE_PROBE_PORTS = 65535
+
+
+def _owner_unknown(infos: list[ProcessInfo]) -> bool:
+    """True when the OS reports a listener but hides which process owns it (PID 0)."""
+    return bool(infos) and all(info.pid == 0 for info in infos)
 
 
 @dataclass
@@ -306,6 +312,9 @@ def _handle_port_target(target: str) -> None:
     port_map = scan.port_map
     if kind == "single":
         infos = port_map.get(start)
+        if infos and _owner_unknown(infos):
+            render_uninspectable_port(stdout_console, start)
+            raise typer.Exit(EXIT_PERMISSION_DENIED)
         if not infos:
             if _is_uninspectable_in_use(scan, start):
                 render_uninspectable_port(stdout_console, start)
@@ -321,14 +330,17 @@ def _handle_port_target(target: str) -> None:
                     tree_cache[info.pid] = get_process_tree(info.pid)
                 render_inspect(stdout_console, info, git_cache[info.cwd], tree_cache[info.pid])
     else:
-        uninspectable_ports: set[int] = set()
+        uninspectable_ports: set[int] = {port for port, infos in port_map.items() if _owner_unknown(infos)}
+        for port in uninspectable_ports:
+            del port_map[port]
         unverified_range = False
         if scan.sockets_incomplete:
             range_len = end - start + 1
             if range_len <= _MAX_RANGE_PROBE_PORTS:
-                for port in range(start, end + 1):
-                    if port not in port_map and probe_port_in_use(port):
-                        uninspectable_ports.add(port)
+                with stdout_console.status("Checking unowned ports...", spinner="dots"):
+                    for port in range(start, end + 1):
+                        if port not in port_map and probe_port_in_use(port):
+                            uninspectable_ports.add(port)
             else:
                 unverified_range = True
                 elevate = "as Administrator" if sys.platform == "win32" else "with sudo"
